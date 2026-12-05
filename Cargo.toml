@@ -7,6 +7,10 @@ members = [
     "crates/aegis-policy",
     "crates/aegis-state",
     "crates/aegis-ledger",
+    "crates/aegis-storage",
+    "crates/aegis-wallet",
+    "crates/aegis-node",
+    "crates/aegis-testkit",
 ]
 
 [workspace.package]

@@ -1,0 +1,16 @@
+[package]
+name = "aegis-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Executable authorization model and M1 scenario"
+
+[dev-dependencies]
+aegis-primitives.workspace = true
+aegis-crypto.workspace = true
+aegis-policy.workspace = true
+aegis-state.workspace = true
+aegis-ledger.workspace = true
+aegis-storage.workspace = true
