@@ -1,0 +1,36 @@
+# Aegis
+
+Aegis is an early, local implementation of a Layer 1 ledger whose spend and recovery rules require two signature families: ML-DSA-65 (FIPS 204) and SLH-DSA-SHAKE-192s (FIPS 205). Compromising one family is not enough to move funds or to replace the other policy. Losing one family locks the funds that need it. There is no 1-of-2 fallback.
+
+This tree is the M0/M1 slice: canonical encoding, the algorithm registry, accounts, transfers, policy rotation, recovery, an encrypted vault, and a local CLI. It is not a public network. It does not mine, gossip, or issue anything of value. Devnet balances are test units.
+
+The design spec's later stages — authenticated state trees, proof of work, peer sync, RPC, a public testnet, and any mainnet — are not implemented. See `docs/adr/` for the choices and the blockers.
+
+## Assumptions that are not proofs
+
+- Lattice ML-DSA and hash-based SLH-DSA fail independently. That is a review assumption.
+- `fips204` 0.5.0 and `fips205` 0.5.0 match FIPS 204/205 and have not been independently audited. Tests cross-check them with RustCrypto `ml-dsa` 0.1.2 and `slh-dsa` 0.2.0-rc.5. The SLH crate is a release candidate and is not a consensus dependency. `oqs` 0.11.0 is not used: its bundled liboqs 0.13.0 has a non-conforming AVX2 ML-DSA verifier.
+- A dual hash `SHA-384 || SHA3-384` is the commitment format. Concatenation is not a proof of every combined property.
+- The local state file detects torn writes. It does not stop an operator from rewriting their own database.
+- The license line `MIT OR Apache-2.0` is a candidate pending owner approval. This repository is not a release.
+
+## Build
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p aegis-testkit
+```
+
+SLH-DSA-SHAKE-192s signatures are large and slow. The scenario test and the CLI walkthrough sign real ones. They do not use a fake verifier.
+
+## Local walkthrough
+
+`scripts/m1-walkthrough.sh` creates a temporary home directory, generates separate family keys, initializes a valueless devnet ledger, creates a second account, transfers 100 atomic units, rejects a replay, rejects an ML-DSA signature that lacks the SLH-DSA witness, rotates spend keys, rejects the old policy, runs recovery across the 1440-block timelock, and reads the state back in a new process. It prints each command's exit code. Secrets stay in the temporary directory.
+
+Command spelling is in `docs/protocol/m1-cli.md`.
+
+## Layout
+
+`aegis-primitives`, `aegis-codec`, `aegis-crypto`, `aegis-policy`, `aegis-state`, `aegis-ledger`, `aegis-storage`, `aegis-wallet`, `aegis-node`, and `aegis-testkit`. Network, mempool, RPC, and consensus crates are omitted until those milestones, rather than checked in empty.

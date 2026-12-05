@@ -1,0 +1,11 @@
+[package]
+name = "aegis-primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Bounded identifiers, amounts, and address encoding for Aegis"
+
+[dependencies]
+thiserror.workspace = true
