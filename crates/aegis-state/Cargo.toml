@@ -1,0 +1,15 @@
+[package]
+name = "aegis-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Account map, supply invariant, and local height harness"
+
+[dependencies]
+aegis-primitives.workspace = true
+aegis-codec.workspace = true
+aegis-crypto.workspace = true
+aegis-policy.workspace = true
+thiserror.workspace = true

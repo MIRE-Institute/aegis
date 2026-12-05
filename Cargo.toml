@@ -4,6 +4,9 @@ members = [
     "crates/aegis-primitives",
     "crates/aegis-codec",
     "crates/aegis-crypto",
+    "crates/aegis-policy",
+    "crates/aegis-state",
+    "crates/aegis-ledger",
 ]
 
 [workspace.package]
