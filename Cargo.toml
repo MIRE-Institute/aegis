@@ -13,6 +13,7 @@ members = [
     "crates/aegis-testkit",
     "crates/aegis-tree",
     "crates/aegis-chain",
+    "crates/aegis-network",
 ]
 
 [workspace.package]
@@ -33,6 +34,7 @@ aegis-storage = { path = "crates/aegis-storage" }
 aegis-wallet = { path = "crates/aegis-wallet" }
 aegis-tree = { path = "crates/aegis-tree" }
 aegis-chain = { path = "crates/aegis-chain" }
+aegis-network = { path = "crates/aegis-network" }
 thiserror = "2"
 sha2 = "0.10"
 sha3 = "0.10"

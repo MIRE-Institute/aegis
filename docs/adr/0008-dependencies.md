@@ -24,6 +24,8 @@ Consensus adapters, pinned in `Cargo.lock` when the first successful build produ
 
 `oqs` 0.11.0 is rejected for verification. Features on the FIPS crates are limited to ML-DSA-65, SLH-DSA-SHAKE-192s, and the default RNG. First-party crates forbid `unsafe`.
 
+Devnet peer transport, recorded in ADR 0013, adds rustls 0.23.48, aws-lc-rs 1.19.0 (pulled in by rustls and rcgen), rcgen 0.14, tokio, and axum. Those crates are not consensus verifiers. aws-lc-rs contains unsafe code in its own crate. The ledger still verifies spend and recovery with fips204 and fips205.
+
 The license line is the candidate `MIT OR Apache-2.0`. It is not owner approval to publish.
 
 ## Consequences

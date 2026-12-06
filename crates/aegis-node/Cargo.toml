@@ -19,6 +19,15 @@ aegis-state.workspace = true
 aegis-codec.workspace = true
 aegis-ledger.workspace = true
 aegis-chain.workspace = true
+aegis-network.workspace = true
 aegis-wallet.workspace = true
 clap.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+aegis-ledger.workspace = true
+aegis-network.workspace = true
+aegis-policy = { path = "../aegis-policy" }
+aegis-state.workspace = true
+aegis-chain.workspace = true
+aegis-primitives.workspace = true

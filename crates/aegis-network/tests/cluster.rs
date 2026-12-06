@@ -1,0 +1,332 @@
+//! Five processes-worth of ledgers, in tasks: sync, partition, rejoin, and a bad peer.
+//!
+//! The OS-process test lives beside the binary. This one drives the same
+//! `run` loop so a failure is a protocol failure rather than a process failure.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use aegis_ledger::{serialize_genesis, ConsensusParams, GenesisSpec};
+use aegis_network::{bootstrap, cert_path, run, Bound, NetConfig};
+use aegis_policy::Policy;
+use aegis_primitives::{AlgorithmId, Amount, Role, DEVNET_NETWORK_ID};
+use aegis_state::{derive_account_id, Account, FeeSchedule, LedgerState, DEVNET_TIMELOCK};
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
+use tokio::time::{sleep, timeout};
+
+#[derive(Debug, Deserialize)]
+struct Status {
+    height: u64,
+    tip: String,
+    peers: usize,
+    rejected_hellos: u64,
+    bad_frames: u64,
+    paused: bool,
+}
+
+struct Running {
+    home: PathBuf,
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<(), aegis_network::NetError>>,
+    bound: Bound,
+    token: String,
+}
+
+#[tokio::test]
+async fn five_nodes_sync_partition_and_reject_a_foreign_genesis() {
+    let root = std::env::temp_dir().join(format!("aegis-m3-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let genesis_home = root.join("genesis");
+    let (genesis, state) = structural_genesis([9u8; 32]);
+    aegis_chain::Chain::initialize(&genesis_home, &genesis, &state).unwrap();
+    let mut homes = vec![genesis_home];
+    for index in 1..5 {
+        let home = root.join(format!("node{index}"));
+        bootstrap(homes[0].as_path(), &home).unwrap();
+        homes.push(home);
+    }
+
+    let mut nodes = Vec::new();
+    for home in homes {
+        nodes.push(start(&home).await);
+    }
+    for node in &nodes {
+        let cert = std::fs::read(cert_path(&node.home)).unwrap();
+        let body = format!(
+            "127.0.0.1:{}\n{}\n{}\n",
+            node.bound.listen.port(),
+            node.bound.peer_id,
+            aegis_primitives::hex_encode(&cert)
+        );
+        for other in &nodes {
+            if other.bound.peer_id == node.bound.peer_id {
+                continue;
+            }
+            let response = http(
+                other.bound.rpc,
+                "POST",
+                "/admin/seed",
+                Some(&other.token),
+                &body,
+            )
+            .await;
+            assert!(response.contains("ok"), "{response}");
+        }
+    }
+
+    for node in &nodes {
+        wait_status(node, |status| status.peers >= 3).await;
+    }
+    let mined = http(
+        nodes[0].bound.rpc,
+        "POST",
+        "/admin/mine",
+        Some(&nodes[0].token),
+        "",
+    )
+    .await;
+    assert!(mined.starts_with("mined "), "{mined}");
+    let mined = http(
+        nodes[0].bound.rpc,
+        "POST",
+        "/admin/mine",
+        Some(&nodes[0].token),
+        "",
+    )
+    .await;
+    assert!(mined.starts_with("mined "), "{mined}");
+    let origin = status_of(&nodes[0]).await;
+    assert_eq!(origin.height, 2);
+    for node in &nodes {
+        let tip = origin.tip.clone();
+        wait_status(node, move |status| status.height == 2 && status.tip == tip).await;
+    }
+
+    for node in &nodes {
+        let response = http(
+            node.bound.rpc,
+            "POST",
+            "/admin/pause",
+            Some(&node.token),
+            "",
+        )
+        .await;
+        assert!(response.contains("paused"), "{response}");
+    }
+    for node in &nodes {
+        wait_status(node, |status| status.paused && status.peers == 0).await;
+    }
+    for _ in 0..3 {
+        let mined = http(
+            nodes[1].bound.rpc,
+            "POST",
+            "/admin/mine",
+            Some(&nodes[1].token),
+            "",
+        )
+        .await;
+        assert!(mined.starts_with("mined "), "{mined}");
+    }
+    let side = http(
+        nodes[2].bound.rpc,
+        "POST",
+        "/admin/mine",
+        Some(&nodes[2].token),
+        "",
+    )
+    .await;
+    assert!(side.starts_with("mined "), "{side}");
+    let heavy = status_of(&nodes[1]).await;
+    assert_eq!(heavy.height, 5);
+    for node in &nodes {
+        let response = http(
+            node.bound.rpc,
+            "POST",
+            "/admin/resume",
+            Some(&node.token),
+            "",
+        )
+        .await;
+        assert!(response.contains("resumed"), "{response}");
+    }
+    for node in &nodes {
+        let tip = heavy.tip.clone();
+        wait_status(node, move |status| status.height == 5 && status.tip == tip).await;
+    }
+
+    let mut garbage = TcpStream::connect(nodes[0].bound.listen).await.unwrap();
+    garbage.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
+    let _ = garbage.read(&mut [0u8; 8]).await;
+    let after = status_of(&nodes[0]).await;
+    assert_eq!(after.height, 5);
+    assert!(after.bad_frames >= 1, "{after:?}");
+
+    let foreign_home = root.join("foreign");
+    let (foreign_genesis, foreign_state) = structural_genesis([8u8; 32]);
+    aegis_chain::Chain::initialize(&foreign_home, &foreign_genesis, &foreign_state).unwrap();
+    let foreign = start(&foreign_home).await;
+    let cert = std::fs::read(cert_path(&foreign.home)).unwrap();
+    let body = format!(
+        "127.0.0.1:{}\n{}\n{}\n",
+        foreign.bound.listen.port(),
+        foreign.bound.peer_id,
+        aegis_primitives::hex_encode(&cert)
+    );
+    http(
+        nodes[0].bound.rpc,
+        "POST",
+        "/admin/seed",
+        Some(&nodes[0].token),
+        &body,
+    )
+    .await;
+    let our_cert = std::fs::read(cert_path(&nodes[0].home)).unwrap();
+    let back = format!(
+        "127.0.0.1:{}\n{}\n{}\n",
+        nodes[0].bound.listen.port(),
+        nodes[0].bound.peer_id,
+        aegis_primitives::hex_encode(&our_cert)
+    );
+    http(
+        foreign.bound.rpc,
+        "POST",
+        "/admin/seed",
+        Some(&foreign.token),
+        &back,
+    )
+    .await;
+    wait_status(&nodes[0], |status| status.rejected_hellos >= 1).await;
+    let still = status_of(&nodes[0]).await;
+    assert_eq!(still.tip, heavy.tip);
+
+    foreign.shutdown.send(true).unwrap();
+    let _ = timeout(Duration::from_secs(5), foreign.task).await;
+    for node in nodes {
+        node.shutdown.send(true).unwrap();
+        let _ = timeout(Duration::from_secs(5), node.task).await;
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn structural_genesis(salt: [u8; 32]) -> (Vec<u8>, LedgerState) {
+    let spend = Policy::seal(
+        Role::Spend,
+        vec![
+            (AlgorithmId::ML_DSA_65, vec![0x11; 1952]),
+            (AlgorithmId::SLH_DSA_SHAKE_192S, vec![0x22; 48]),
+        ],
+    )
+    .unwrap();
+    let recovery = Policy::seal(
+        Role::Recovery,
+        vec![
+            (AlgorithmId::ML_DSA_65, vec![0x33; 1952]),
+            (AlgorithmId::SLH_DSA_SHAKE_192S, vec![0x44; 48]),
+        ],
+    )
+    .unwrap();
+    let spec = GenesisSpec {
+        network_id: DEVNET_NETWORK_ID,
+        timelock: DEVNET_TIMELOCK,
+        fees: FeeSchedule::ZERO,
+        allocation: Amount::new(1_000),
+        salt,
+        spend: spend.clone(),
+        recovery: recovery.clone(),
+        pops: Vec::new(),
+        consensus: ConsensusParams::devnet(),
+    };
+    let (bytes, commitment) = serialize_genesis(&spec).unwrap();
+    let treasury = derive_account_id(&DEVNET_NETWORK_ID, &salt, &spend, &recovery).unwrap();
+    let account = Account::genesis(treasury, Amount::new(1_000), spend, recovery).unwrap();
+    let state = LedgerState::from_accounts(
+        DEVNET_NETWORK_ID,
+        DEVNET_TIMELOCK,
+        FeeSchedule::ZERO,
+        treasury,
+        commitment,
+        vec![account],
+    )
+    .unwrap();
+    (bytes, state)
+}
+
+async fn start(home: &Path) -> Running {
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let cfg = NetConfig {
+        home: home.to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        rpc: "127.0.0.1:0".parse().unwrap(),
+        rpc_public: false,
+        seeds: Vec::new(),
+        mine: false,
+        mine_interval: Duration::from_secs(60),
+        shutdown: Some(shutdown_rx),
+        bound: Some(bound_tx),
+    };
+    let task = tokio::spawn(run(cfg));
+    let bound = timeout(Duration::from_secs(10), bound_rx)
+        .await
+        .expect("bind")
+        .expect("bound");
+    let token = std::fs::read_to_string(home.join("rpc.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    Running {
+        home: home.to_path_buf(),
+        shutdown,
+        task,
+        bound,
+        token,
+    }
+}
+
+async fn wait_status(node: &Running, mut pred: impl FnMut(&Status) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        last = http(node.bound.rpc, "GET", "/status", None, "").await;
+        if let Ok(status) = serde_json::from_str::<Status>(&last) {
+            if pred(&status) {
+                return;
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    panic!("timed out waiting for {} : {last}", node.bound.peer_id);
+}
+
+async fn status_of(node: &Running) -> Status {
+    let body = http(node.bound.rpc, "GET", "/status", None, "").await;
+    serde_json::from_str(&body).unwrap_or_else(|_| panic!("status: {body}"))
+}
+
+async fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf);
+    text.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+}

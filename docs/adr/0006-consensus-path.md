@@ -22,4 +22,4 @@ Devnet and a future public network share the transaction rules. They do not shar
 
 - Mainnet retarget bounds and genesis target are still unspecified. Devnet uses the values in ADR 0012.
 - No ASIC-resistance claim is made.
-- Post-quantum authenticated transport is not selected. M1 has no network.
+- Devnet peer transport is selected in ADR 0013. It is not a mainnet deployment, and the devnet target is still not hashpower security.

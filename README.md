@@ -2,9 +2,9 @@
 
 Aegis is an early, local implementation of a Layer 1 ledger whose spend and recovery rules require two signature families: ML-DSA-65 (FIPS 204) and SLH-DSA-SHAKE-192s (FIPS 205). Compromising one family is not enough to move funds or to replace the other policy. Losing one family locks the funds that need it. There is no 1-of-2 fallback.
 
-This tree is a local devnet ledger: canonical encoding, the algorithm registry, accounts, transfers, policy rotation, recovery, an encrypted vault, a sorted Merkle tree, blocks, and proof of work. It is not a public network. It does not gossip or issue anything of value. Devnet balances are test units. The devnet proof-of-work target is the maximum, which is not hashpower security and not finality.
+This tree is a local devnet ledger: canonical encoding, the algorithm registry, accounts, transfers, policy rotation, recovery, an encrypted vault, a sorted Merkle tree, blocks, proof of work, and a peer process. It is not a public network. It does not issue anything of value. Devnet balances are test units. The devnet proof-of-work target is the maximum, which is not hashpower security and not finality.
 
-Peer sync, RPC, a public testnet, and any mainnet are not implemented. See `docs/adr/` for the choices and the blockers.
+`aegis net run` syncs pinned peers over TLS 1.3 with X25519MLKEM768 and ML-DSA-65. A public testnet and any mainnet are not implemented. See `docs/adr/` for the choices and the blockers.
 
 ## Assumptions that are not proofs
 
@@ -33,4 +33,4 @@ Command spelling is in `docs/protocol/m1-cli.md`.
 
 ## Layout
 
-`aegis-primitives`, `aegis-codec`, `aegis-crypto`, `aegis-policy`, `aegis-state`, `aegis-tree`, `aegis-ledger`, `aegis-storage`, `aegis-chain`, `aegis-wallet`, `aegis-node`, and `aegis-testkit`. Peer and RPC crates are omitted until that milestone, rather than checked in empty.
+`aegis-primitives`, `aegis-codec`, `aegis-crypto`, `aegis-policy`, `aegis-state`, `aegis-tree`, `aegis-ledger`, `aegis-storage`, `aegis-chain`, `aegis-network`, `aegis-wallet`, `aegis-node`, and `aegis-testkit`. Five-process Docker Compose is in `deploy/devnet`.

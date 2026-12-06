@@ -21,4 +21,4 @@ These values are compiled into protocol version 1 and written into `genesis.bin`
 | Proof-of-work limit and genesis target | 48 bytes of `0xff` |
 | Genesis time | `1700000000` |
 
-`aegis chain mine` extends the local tip. The devnet target is the maximum, so this is not hashpower security and not finality. A local operator can rewrite the disk. Subsidy 0 is an explicit genesis field, not a monetary-policy decision. Mainnet parameters are not these values.
+`aegis chain mine` extends the local tip. `aegis net run` gossips that tip to pinned peers. The devnet target is the maximum, so this is not hashpower security and not finality. A local operator can rewrite the disk. Subsidy 0 is an explicit genesis field, not a monetary-policy decision. Mainnet parameters are not these values. Peer transport is ADR 0013.

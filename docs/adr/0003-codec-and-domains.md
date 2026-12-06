@@ -30,6 +30,7 @@ Domain separation for every consensus hash is `u16 domain || u32 length || paylo
 | 13 | genesis manifest |
 | 14 | SHA3-384 proof-of-work preimage, not a block id |
 | 15 | Merkle root bound to its leaf count |
+| 16 | transport peer id (ML-DSA-65 public key for the devnet session, not an account key) |
 
 The signed message is not a hash domain. It is `u16 role || canonical intent bytes` (or the genesis descriptor for enrollment proofs), signed under context `AEGIS-V1`. The role is outside the intent so every witness can sign the same intent bytes while a spend signature cannot be replayed as a recovery signature.
 

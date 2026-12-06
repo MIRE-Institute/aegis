@@ -11,6 +11,7 @@
 mod block;
 mod pow;
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -20,11 +21,12 @@ use aegis_primitives::{hex_encode, HashPair, MAX_BLOCK_BYTES};
 use aegis_state::{LedgerState, StateError};
 use aegis_storage::{Store, StoreError, Tip};
 
+pub use block::HEADER_LEN;
 use block::{
-    coinbase_bytes, coinbase_id, decode_body, encode_body, witness_root, Header, HEADER_LEN,
-    HEADER_VERSION,
+    coinbase_bytes, coinbase_id, decode_body, encode_body, witness_root, Header, HEADER_VERSION,
 };
-use pow::{asert_target, block_work, meets_target, proof_hash, Target, Work};
+pub use pow::Work;
+use pow::{asert_target, block_work, meets_target, proof_hash, Target};
 
 const NONCE_ATTEMPTS: u64 = 100_000;
 const FUTURE_SKEW_SECONDS: u64 = 2 * 60 * 60;
@@ -181,6 +183,49 @@ impl Chain {
             Some(id) => self.records[id].header.target.0,
             None => self.view.consensus.genesis_target,
         }
+    }
+
+    pub fn genesis_id(&self) -> HashPair {
+        self.genesis_id
+    }
+
+    /// Whether adopting `tip` at `work` would replace the canonical tip.
+    pub fn prefers(&self, work: Work, tip: HashPair) -> bool {
+        match work.cmp(&self.work) {
+            Ordering::Greater => true,
+            Ordering::Equal => tip < self.tip_id(),
+            Ordering::Less => false,
+        }
+    }
+
+    pub fn block_bytes(&self, id: HashPair) -> Option<Vec<u8>> {
+        self.records.get(&id).map(|record| record.bytes.clone())
+    }
+
+    /// Canonical headers beginning at `height`. Height 0 is the genesis state and has no header.
+    pub fn headers_from(&self, height: u64, limit: usize) -> Vec<Vec<u8>> {
+        if height == 0 || limit == 0 {
+            return Vec::new();
+        }
+        let start = (height - 1) as usize;
+        if start >= self.ids.len() {
+            return Vec::new();
+        }
+        self.ids[start..]
+            .iter()
+            .take(limit)
+            .filter_map(|id| self.records.get(id).map(|record| record.header.bytes()))
+            .collect()
+    }
+
+    pub fn genesis_snapshot(&self) -> Result<Vec<u8>, ChainError> {
+        let Some(store) = &self.store else {
+            return Err(ChainError::Consensus("in-memory chain has no snapshot"));
+        };
+        let name = hex_encode(self.genesis_id.as_bytes());
+        store
+            .read_blob("snapshots", &name)?
+            .ok_or(ChainError::Consensus("genesis snapshot is missing"))
     }
 
     pub fn ingest(&mut self, bytes: Vec<u8>, now: Option<u64>) -> Result<Outcome, ChainError> {
@@ -800,6 +845,21 @@ mod tests {
         );
         assert!(chain.mine(vec![vec![1, 2, 3]], treasury).is_err());
         assert_eq!(chain.height(), 3);
+    }
+
+    #[test]
+    fn headers_follow_the_canonical_chain() {
+        let (mut chain, treasury, _) = started(0, 1);
+        assert!(chain.headers_from(0, 8).is_empty());
+        assert!(chain.headers_from(1, 8).is_empty());
+        chain.mine(Vec::new(), treasury).unwrap();
+        let headers = chain.headers_from(1, 8);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].len(), HEADER_LEN);
+        let body = chain.block_bytes(chain.tip_id()).unwrap();
+        assert!(body.starts_with(&headers[0]));
+        assert_eq!(chain.genesis_id(), chain.view().commitment);
+        assert!(!chain.prefers(chain.cumulative_work(), chain.tip_id()));
     }
 
     #[test]

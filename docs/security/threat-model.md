@@ -1,4 +1,4 @@
-# Threat model (M1 scope)
+# Threat model (devnet scope)
 
 This file restates the design spec's assumptions for the code that exists. It is not an audit.
 
@@ -10,19 +10,20 @@ The abstract model in `aegis-testkit` also checks the unpublished 2-of-3 predica
 
 ## What this milestone does not enforce
 
-- Agreement between two machines. There is no network. Local devnet proof of work uses the maximum target, so it is not hashpower security and not finality.
+- Hashpower security or finality. Local devnet proof of work uses the maximum target. Peers can sync that chain. Agreement among those peers is still not a claim about an open network.
 - Availability after one family is lost. 2-of-2 fails closed.
 - Safety against an adversary who can sign for every required family, or who controls the wallet host.
 - Safety against a rewritten local database. The state file's hash detects accidents, not a malicious disk.
-- Post-quantum transport, confidential amounts, or finality.
+- Confidential amounts.
 - Economic security. Devnet balances are valueless test units.
 - Independence of the two families. That remains a review assumption.
+- A public-web PKI. Peer authentication is a pinned ML-DSA certificate plus an fips204 signature over the TLS exporter. ADR 0013 records which parts rustls and aws-lc-rs provide.
 
 ## Keys
 
 Keys for different families are generated with separate CSPRNG draws and stored in separate vault files. They are not derived from one mnemonic. Reusing a passphrase across vaults is still a correlation. Vault encryption is Argon2id plus XChaCha20-Poly1305 with the devnet KDF floor. That floor is not a mainnet parameter.
 
-Private keys are not accepted on a network API. M1 has no RPC. Debug formatting of key types omits the secret.
+Private keys are not accepted on the RPC. Loopback is the default bind. Admin routes require the token in `rpc.token`. Debug formatting of key types omits the secret. The transport seed in `peer.seed` is a peer identity, not an account vault.
 
 ## Verification boundary
 

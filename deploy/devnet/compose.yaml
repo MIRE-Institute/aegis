@@ -1,0 +1,35 @@
+# Five devnet processes on one Docker network.
+# Prepare the data directories first. See deploy/devnet/README.md.
+# Published RPC ports are bound to host loopback. Peer ports stay on the compose network.
+
+services:
+  node0:
+    image: aegis-devnet
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9730", "--rpc-public", "--mine", "--mine-interval-ms", "2000"]
+    volumes: ["./data/node0:/data"]
+    ports: ["127.0.0.1:9730:9730"]
+  node1:
+    image: aegis-devnet
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9731", "--rpc-public"]
+    volumes: ["./data/node1:/data"]
+    ports: ["127.0.0.1:9731:9731"]
+  node2:
+    image: aegis-devnet
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9732", "--rpc-public"]
+    volumes: ["./data/node2:/data"]
+    ports: ["127.0.0.1:9732:9732"]
+  node3:
+    image: aegis-devnet
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9733", "--rpc-public"]
+    volumes: ["./data/node3:/data"]
+    ports: ["127.0.0.1:9733:9733"]
+  node4:
+    image: aegis-devnet
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9734", "--rpc-public"]
+    volumes: ["./data/node4:/data"]
+    ports: ["127.0.0.1:9734:9734"]

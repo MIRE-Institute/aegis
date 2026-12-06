@@ -1,0 +1,1250 @@
+//! One devnet process: accept, dial, sync, mine, and serve RPC.
+//!
+//! A node is fully synced when no connected peer advertises a better tip.
+//! Header batches are bounded. Block bodies are applied through `Chain::ingest`.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aegis_chain::{Chain, ChainError, Work};
+use aegis_crypto::fill_random;
+use aegis_primitives::{hex_encode, HashPair, PROTOCOL_VERSION};
+use aegis_state::LedgerState;
+use aegis_storage::GENESIS_FILE;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
+use tokio::time::{sleep, timeout};
+
+use crate::frame::{read_frame, write_frame, MAX_FRAME};
+use crate::identity::{
+    self, ensure_identity, verify_binding, Identity, EXPORTER_LABEL, EXPORTER_LEN,
+};
+use crate::mempool::{Mempool, Reject};
+use crate::message::{decode, encode, parse_header, Hello, Message, HEADER_LEN};
+use crate::rpc::{self, Limiter};
+use crate::tls::{self, require_hybrid};
+use crate::NetError;
+
+const MAX_OUTBOUND: usize = 8;
+const MAX_INBOUND: usize = 16;
+/// One address may hold at most half of the inbound table. Localhost devnet
+/// peers share an address, so the cap stays above a five-node mesh.
+const MAX_PER_IP: usize = 8;
+const MAX_HANDSHAKES: usize = 32;
+const MAX_HEADER_ROUNDS: u32 = 4096;
+const MAX_QUEUED_BLOCKS: usize = 256;
+const BAN_SCORE: i32 = -40;
+const BAN_FOR: Duration = Duration::from_secs(600);
+const PUBLIC_RPS: usize = 60;
+
+#[derive(Clone)]
+pub struct Seed {
+    pub host: String,
+    pub port: u16,
+    pub peer_id: HashPair,
+    pub cert_der: Vec<u8>,
+}
+
+pub struct NetConfig {
+    pub home: PathBuf,
+    pub listen: SocketAddr,
+    pub rpc: SocketAddr,
+    pub rpc_public: bool,
+    pub seeds: Vec<Seed>,
+    pub mine: bool,
+    pub mine_interval: Duration,
+    pub shutdown: Option<watch::Receiver<bool>>,
+    pub bound: Option<oneshot::Sender<Bound>>,
+}
+
+pub struct Bound {
+    pub listen: SocketAddr,
+    pub rpc: SocketAddr,
+    pub peer_id: HashPair,
+}
+
+pub struct Status {
+    pub height: u64,
+    pub tip: String,
+    pub work: String,
+    pub peers: usize,
+    pub synced: bool,
+    pub mempool_txs: usize,
+    pub mempool_bytes: usize,
+    pub invalid_txs: u64,
+    pub invalid_blocks: u64,
+    pub rejected_hellos: u64,
+    pub bad_frames: u64,
+    pub paused: bool,
+    pub peer_id: String,
+}
+
+struct PeerLink {
+    remote: SocketAddr,
+    outbound: bool,
+    tx: mpsc::Sender<Message>,
+    work: Work,
+    tip: HashPair,
+    height: u64,
+}
+
+struct PeerTable {
+    connected: BTreeMap<HashPair, PeerLink>,
+    scores: BTreeMap<HashPair, i32>,
+    banned: BTreeMap<HashPair, Instant>,
+    invalid_tx: BTreeMap<HashPair, u32>,
+}
+
+impl PeerTable {
+    fn new() -> Self {
+        Self {
+            connected: BTreeMap::new(),
+            scores: BTreeMap::new(),
+            banned: BTreeMap::new(),
+            invalid_tx: BTreeMap::new(),
+        }
+    }
+
+    fn banned(&self, id: HashPair) -> bool {
+        self.banned
+            .get(&id)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn penalize(&mut self, id: HashPair, amount: i32) -> bool {
+        let score = self.scores.entry(id).or_insert(0);
+        *score = score.saturating_sub(amount);
+        if *score <= BAN_SCORE {
+            self.banned.insert(id, Instant::now() + BAN_FOR);
+            self.connected.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    invalid_txs: u64,
+    invalid_blocks: u64,
+    rejected_hellos: u64,
+    bad_frames: u64,
+}
+
+pub struct Hub {
+    home: PathBuf,
+    chain: Mutex<Chain>,
+    pool: Mutex<Mempool>,
+    peers: Mutex<PeerTable>,
+    seeds: Mutex<Vec<Seed>>,
+    pause: watch::Sender<bool>,
+    pause_rx: watch::Receiver<bool>,
+    mining: AtomicBool,
+    mine_interval: Duration,
+    stats: Mutex<Counters>,
+    identity: Identity,
+    pub token: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    listen_port: AtomicUsize,
+    limiter: Mutex<Limiter>,
+    shutdown: watch::Receiver<bool>,
+    dial_notify: Notify,
+    handshakes: AtomicUsize,
+}
+
+struct Fetch {
+    rounds: u32,
+    queued: VecDeque<HashPair>,
+    waiting: Option<Instant>,
+}
+
+struct ChannelBinding {
+    peer_cert: Vec<u8>,
+    exporter_ours: [u8; EXPORTER_LEN],
+    exporter_peer: [u8; EXPORTER_LEN],
+}
+
+pub fn peer_identity(home: &Path) -> Result<HashPair, NetError> {
+    Ok(ensure_identity(home)?.peer_id())
+}
+
+pub fn bootstrap(from: &Path, to: &Path) -> Result<(), NetError> {
+    if to.join(aegis_storage::STATE_FILE).exists() {
+        return Err(NetError::Msg("destination home already has a ledger"));
+    }
+    let src = Chain::open(from)?;
+    let snapshot = src.genesis_snapshot()?;
+    let state = LedgerState::decode(&snapshot).map_err(|err| NetError::Detail(err.to_string()))?;
+    let genesis = fs::read(from.join(GENESIS_FILE))?;
+    Chain::initialize(to, &genesis, &state)?;
+    Ok(())
+}
+
+pub fn run_blocking(mut cfg: NetConfig) -> Result<(), NetError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        if cfg.shutdown.is_none() {
+            let (tx, rx) = watch::channel(false);
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = tx.send(true);
+            });
+            cfg.shutdown = Some(rx);
+        }
+        run(cfg).await
+    })
+}
+
+pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".parse().unwrap_or_default()),
+        )
+        .try_init();
+    if !cfg.rpc.ip().is_loopback() && !cfg.rpc_public {
+        return Err(NetError::Msg(
+            "refusing a non-loopback RPC bind without --rpc-public",
+        ));
+    }
+    let shutdown = cfg.shutdown.clone().ok_or(NetError::Msg("shutdown"))?;
+    let chain = Chain::open(&cfg.home)?;
+    let mut pool = Mempool::default();
+    pool.reload(&cfg.home, chain.state())?;
+    let identity = ensure_identity(&cfg.home)?;
+    let token = identity::load_token(&cfg.home)?;
+    let mut seeds = load_seeds(&cfg.home)?;
+    for seed in cfg.seeds {
+        if !seeds.iter().any(|have| have.peer_id == seed.peer_id) {
+            seeds.push(seed);
+        }
+    }
+    let provider = tls::provider()?;
+    let (pause, pause_rx) = watch::channel(false);
+    let hub = Arc::new(Hub {
+        home: cfg.home.clone(),
+        chain: Mutex::new(chain),
+        pool: Mutex::new(pool),
+        peers: Mutex::new(PeerTable::new()),
+        seeds: Mutex::new(seeds),
+        pause,
+        pause_rx,
+        mining: AtomicBool::new(cfg.mine),
+        mine_interval: cfg.mine_interval,
+        stats: Mutex::new(Counters::default()),
+        identity,
+        token,
+        provider,
+        listen_port: AtomicUsize::new(cfg.listen.port() as usize),
+        limiter: Mutex::new(Limiter::new()),
+        shutdown,
+        dial_notify: Notify::new(),
+        handshakes: AtomicUsize::new(0),
+    });
+    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+    let listen_addr = listener.local_addr()?;
+    hub.listen_port
+        .store(listen_addr.port() as usize, AtomicOrdering::Relaxed);
+    let rpc_listener = tokio::net::TcpListener::bind(cfg.rpc).await?;
+    let rpc_addr = rpc_listener.local_addr()?;
+    if let Some(bound) = cfg.bound {
+        let _ = bound.send(Bound {
+            listen: listen_addr,
+            rpc: rpc_addr,
+            peer_id: hub.identity.peer_id(),
+        });
+    }
+    print_banner(&hub, listen_addr, rpc_addr)?;
+    let accept = tokio::spawn(accept_loop(Arc::clone(&hub), listener));
+    let dial = tokio::spawn(dial_loop(Arc::clone(&hub)));
+    let mine = tokio::spawn(mine_loop(Arc::clone(&hub)));
+    let rpc_hub = Arc::clone(&hub);
+    let rpc_shutdown = hub.shutdown.clone();
+    let rpc = tokio::spawn(async move {
+        let app = rpc::router(rpc_hub);
+        let mut stop = rpc_shutdown;
+        let _ = axum::serve(rpc_listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop.wait_for(|flag| *flag).await;
+            })
+            .await;
+    });
+    let mut stop = hub.shutdown.clone();
+    let _ = stop.wait_for(|flag| *flag).await;
+    accept.abort();
+    dial.abort();
+    mine.abort();
+    rpc.abort();
+    Ok(())
+}
+
+fn print_banner(hub: &Hub, listen: SocketAddr, rpc: SocketAddr) -> Result<(), NetError> {
+    let mut out = std::io::stdout();
+    use std::io::Write;
+    writeln!(out, "peer_id: {}", hub.identity.peer_id())?;
+    writeln!(out, "listen: {listen}")?;
+    writeln!(out, "rpc: {rpc}")?;
+    writeln!(
+        out,
+        "note: peer transport is TLS 1.3, X25519MLKEM768 only, ML-DSA-65 certificates, plus an fips204 signature over the exporter"
+    )?;
+    writeln!(
+        out,
+        "note: devnet proof-of-work target is the maximum; this is not hashpower security and not finality"
+    )?;
+    writeln!(
+        out,
+        "note: seeds have no ledger authority; inbound peers must present a pinned certificate"
+    )?;
+    writeln!(
+        out,
+        "note: a local operator can rewrite this disk; the easy target does not authenticate it"
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+impl Hub {
+    pub fn allow_public(&self) -> bool {
+        let Ok(mut limiter) = self.limiter.try_lock() else {
+            return false;
+        };
+        limiter.allow(PUBLIC_RPS)
+    }
+
+    pub async fn status(&self) -> Status {
+        let chain = self.chain.lock().await;
+        let pool = self.pool.lock().await;
+        let peers = self.peers.lock().await;
+        let stats = self.stats.lock().await;
+        let paused = *self.pause_rx.borrow();
+        let ahead = peers
+            .connected
+            .values()
+            .any(|peer| chain.prefers(peer.work, peer.tip));
+        Status {
+            height: chain.height(),
+            tip: chain.tip_id().to_string(),
+            work: hex_encode(&chain.work_bytes()),
+            peers: peers.connected.len(),
+            synced: !paused && !ahead,
+            mempool_txs: pool.len(),
+            mempool_bytes: pool.byte_len(),
+            invalid_txs: stats.invalid_txs,
+            invalid_blocks: stats.invalid_blocks,
+            rejected_hellos: stats.rejected_hellos,
+            bad_frames: stats.bad_frames,
+            paused,
+            peer_id: self.identity.peer_id().to_string(),
+        }
+    }
+
+    pub async fn submit_tx(&self, bytes: &[u8]) -> Result<HashPair, Reject> {
+        let chain = self.chain.lock().await;
+        let mut pool = self.pool.lock().await;
+        let id = pool.admit(chain.state(), bytes)?;
+        let _ = pool.store(&self.home);
+        drop(pool);
+        drop(chain);
+        gossip(self, Message::TxInv(vec![id]), None).await;
+        Ok(id)
+    }
+
+    pub async fn mine_once(&self) -> Result<String, NetError> {
+        let text = {
+            let mut chain = self.chain.lock().await;
+            let mut pool = self.pool.lock().await;
+            let _ = pool.reload(&self.home, chain.state());
+            let txs = pool.select(chain.state());
+            let sink = chain.state().fee_sink();
+            let outcome = chain.mine(txs.clone(), sink)?;
+            pool.remove(&txs);
+            pool.revalidate(chain.state());
+            let _ = pool.store(&self.home);
+            format!("mined {} {}\n", outcome.height, outcome.id)
+        };
+        announce(self).await;
+        Ok(text)
+    }
+
+    pub async fn set_paused(&self, paused: bool) {
+        let _ = self.pause.send(paused);
+        if paused {
+            let mut peers = self.peers.lock().await;
+            peers.connected.clear();
+        } else {
+            self.dial_notify.notify_one();
+        }
+    }
+
+    pub async fn add_seed(&self, seed: Seed) -> Result<(), NetError> {
+        {
+            let mut seeds = self.seeds.lock().await;
+            if let Some(existing) = seeds.iter_mut().find(|have| have.peer_id == seed.peer_id) {
+                *existing = seed.clone();
+            } else {
+                seeds.push(seed.clone());
+            }
+            write_seeds(&self.home, &seeds)?;
+        }
+        self.dial_notify.notify_one();
+        Ok(())
+    }
+}
+
+async fn accept_loop(hub: Arc<Hub>, listener: tokio::net::TcpListener) {
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, remote)) = accepted else { break };
+                if *hub.pause_rx.borrow() {
+                    continue;
+                }
+                if !admit_socket(&hub, remote, false).await {
+                    continue;
+                }
+                let hub = Arc::clone(&hub);
+                tokio::spawn(async move {
+                    if let Err(err) = handshake_server(hub, stream, remote).await {
+                        tracing::debug!(%err, %remote, "inbound ended");
+                    }
+                });
+            }
+            _ = shutdown_flag(&hub) => break,
+        }
+    }
+}
+
+async fn dial_loop(hub: Arc<Hub>) {
+    let mut pause = hub.pause_rx.clone();
+    let mut shutdown = hub.shutdown.clone();
+    loop {
+        if !*pause.borrow() && !*shutdown.borrow() {
+            dial_ready(Arc::clone(&hub)).await;
+        }
+        tokio::select! {
+            _ = hub.dial_notify.notified() => {}
+            _ = pause.changed() => {}
+            _ = sleep(Duration::from_secs(5)) => {}
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn mine_loop(hub: Arc<Hub>) {
+    let mut tick = tokio::time::interval(hub.mine_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut shutdown = hub.shutdown.clone();
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if hub.mining.load(AtomicOrdering::Relaxed) {
+                    if let Err(err) = hub.mine_once().await {
+                        tracing::debug!(%err, "mine attempt");
+                    }
+                }
+            }
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_flag(hub: &Hub) {
+    let mut shutdown = hub.shutdown.clone();
+    let _ = shutdown.wait_for(|flag| *flag).await;
+}
+
+async fn admit_socket(hub: &Hub, remote: SocketAddr, outbound: bool) -> bool {
+    if hub.handshakes.load(AtomicOrdering::Relaxed) >= MAX_HANDSHAKES {
+        return false;
+    }
+    let peers = hub.peers.lock().await;
+    let inbound = peers
+        .connected
+        .values()
+        .filter(|peer| !peer.outbound)
+        .count();
+    let outbound_n = peers
+        .connected
+        .values()
+        .filter(|peer| peer.outbound)
+        .count();
+    let same_ip = peers
+        .connected
+        .values()
+        .filter(|peer| peer.remote.ip() == remote.ip())
+        .count();
+    if same_ip >= MAX_PER_IP {
+        return false;
+    }
+    if outbound {
+        outbound_n < MAX_OUTBOUND
+    } else {
+        inbound < MAX_INBOUND
+    }
+}
+
+async fn dial_ready(hub: Arc<Hub>) {
+    let seeds = hub.seeds.lock().await.clone();
+    let mut seeds = seeds;
+    shuffle(&mut seeds);
+    for seed in seeds {
+        if *hub.pause_rx.borrow() {
+            return;
+        }
+        if !admit_socket(&hub, SocketAddr::from(([0, 0, 0, 0], seed.port)), true).await {
+            return;
+        }
+        let hub = Arc::clone(&hub);
+        dial_one(hub, seed).await;
+    }
+}
+
+async fn dial_one(hub: Arc<Hub>, seed: Seed) {
+    if hub.peers.lock().await.connected.contains_key(&seed.peer_id)
+        || hub.peers.lock().await.banned(seed.peer_id)
+        || seed.peer_id == hub.identity.peer_id()
+    {
+        return;
+    }
+    let Ok(mut lookup) = tokio::net::lookup_host((seed.host.as_str(), seed.port)).await else {
+        return;
+    };
+    let Some(remote) = lookup.next() else {
+        return;
+    };
+    let connect = timeout(Duration::from_secs(10), TcpStream::connect(remote)).await;
+    let Ok(Ok(stream)) = connect else {
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let hub_for_task = Arc::clone(&hub);
+    let seed_for_task = seed.clone();
+    tokio::spawn(async move {
+        if let Err(err) = handshake_client(hub_for_task, stream, remote, seed_for_task).await {
+            tracing::debug!(%err, %remote, "outbound ended");
+        }
+    });
+}
+
+async fn handshake_client(
+    hub: Arc<Hub>,
+    stream: TcpStream,
+    remote: SocketAddr,
+    seed: Seed,
+) -> Result<(), NetError> {
+    let slot_hub = Arc::clone(&hub);
+    let _slot = HandshakeSlot::enter(&slot_hub)?;
+    let config = tls::client_config(&hub.identity, seed.cert_der.clone(), hub.provider.clone())?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let name = rustls::pki_types::ServerName::try_from("aegis-devnet-peer")
+        .map_err(|_| NetError::Msg("server name"))?;
+    let tls = timeout(Duration::from_secs(10), connector.connect(name, stream))
+        .await
+        .map_err(|_| NetError::Msg("handshake timeout"))?
+        .map_err(|err| NetError::Tls(err.to_string()))?;
+    let binding = channel_binding(tls.get_ref().1, hub.identity.cert_der())?;
+    session(hub, tls, remote, true, Some(seed), binding).await
+}
+
+async fn handshake_server(
+    hub: Arc<Hub>,
+    stream: TcpStream,
+    remote: SocketAddr,
+) -> Result<(), NetError> {
+    let slot_hub = Arc::clone(&hub);
+    let _slot = HandshakeSlot::enter(&slot_hub)?;
+    let _ = stream.set_nodelay(true);
+    let pins: Vec<Vec<u8>> = hub
+        .seeds
+        .lock()
+        .await
+        .iter()
+        .map(|seed| seed.cert_der.clone())
+        .collect();
+    let config = tls::server_config(&hub.identity, pins, hub.provider.clone())?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let tls = timeout(Duration::from_secs(10), acceptor.accept(stream))
+        .await
+        .map_err(|_| NetError::Msg("handshake timeout"))?
+        .map_err(|err| {
+            hub.stats
+                .try_lock()
+                .map(|mut stats| stats.bad_frames += 1)
+                .ok();
+            NetError::Tls(err.to_string())
+        })?;
+    let binding = channel_binding(tls.get_ref().1, hub.identity.cert_der())?;
+    session(hub, tls, remote, false, None, binding).await
+}
+
+trait TlsSession {
+    fn common(&self) -> &rustls::CommonState;
+    fn export(&self, output: &mut [u8], context: Option<&[u8]>) -> Result<(), rustls::Error>;
+}
+
+impl TlsSession for rustls::ClientConnection {
+    fn common(&self) -> &rustls::CommonState {
+        self
+    }
+
+    fn export(&self, output: &mut [u8], context: Option<&[u8]>) -> Result<(), rustls::Error> {
+        self.export_keying_material(output, EXPORTER_LABEL, context)
+            .map(|_| ())
+    }
+}
+
+impl TlsSession for rustls::ServerConnection {
+    fn common(&self) -> &rustls::CommonState {
+        self
+    }
+
+    fn export(&self, output: &mut [u8], context: Option<&[u8]>) -> Result<(), rustls::Error> {
+        self.export_keying_material(output, EXPORTER_LABEL, context)
+            .map(|_| ())
+    }
+}
+
+fn channel_binding(conn: &impl TlsSession, our_cert: &[u8]) -> Result<ChannelBinding, NetError> {
+    let state = conn.common();
+    require_hybrid(state.negotiated_key_exchange_group())?;
+    let peer_cert = state
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or(NetError::Msg("missing peer certificate"))?
+        .as_ref()
+        .to_vec();
+    let mut exporter_ours = [0u8; EXPORTER_LEN];
+    conn.export(&mut exporter_ours, Some(our_cert))
+        .map_err(|err| NetError::Tls(err.to_string()))?;
+    let mut exporter_peer = [0u8; EXPORTER_LEN];
+    conn.export(&mut exporter_peer, Some(peer_cert.as_slice()))
+        .map_err(|err| NetError::Tls(err.to_string()))?;
+    Ok(ChannelBinding {
+        peer_cert,
+        exporter_ours,
+        exporter_peer,
+    })
+}
+
+async fn session<S>(
+    hub: Arc<Hub>,
+    mut stream: S,
+    remote: SocketAddr,
+    outbound: bool,
+    expected: Option<Seed>,
+    binding: ChannelBinding,
+) -> Result<(), NetError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if *hub.pause_rx.borrow() || *hub.shutdown.borrow() {
+        return Ok(());
+    }
+    let hello = hello_with_binding(&hub, &binding.exporter_ours).await?;
+    write_message(&mut stream, &hello).await?;
+    let frame = match read_frame(&mut stream).await {
+        Ok(frame) => frame,
+        Err(_) => {
+            let mut stats = hub.stats.lock().await;
+            stats.bad_frames += 1;
+            return Err(NetError::Msg("peer frame"));
+        }
+    };
+    if frame.len() > MAX_FRAME {
+        let mut stats = hub.stats.lock().await;
+        stats.bad_frames += 1;
+        return Err(NetError::Msg("peer frame"));
+    }
+    let Message::Hello(their) = decode(&frame).map_err(|_| NetError::Msg("hello"))? else {
+        reject_hello(&hub).await;
+        return Err(NetError::Msg("first message was not hello"));
+    };
+    let peer_id = match check_hello(&hub, &their, &binding, expected.as_ref()).await {
+        Ok(id) => id,
+        Err(err) => {
+            reject_hello(&hub).await;
+            return Err(err);
+        }
+    };
+    if peer_id == hub.identity.peer_id() || hub.peers.lock().await.banned(peer_id) {
+        return Ok(());
+    }
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    {
+        let mut peers = hub.peers.lock().await;
+        if peers.connected.contains_key(&peer_id) {
+            return Ok(());
+        }
+        peers.connected.insert(
+            peer_id,
+            PeerLink {
+                remote,
+                outbound,
+                tx: out_tx.clone(),
+                work: Work::from_bytes(their.work),
+                tip: their.tip,
+                height: their.height,
+            },
+        );
+    }
+    let inserted = peer_id;
+    let mut fetch = Fetch {
+        rounds: 0,
+        queued: VecDeque::new(),
+        waiting: None,
+    };
+    let mut local = consider_sync(&hub, &mut fetch, their.height, their.work, their.tip).await;
+    let (read, mut write) = tokio::io::split(stream);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>, ()>>(8);
+    let reader = tokio::spawn(async move {
+        let mut read = read;
+        loop {
+            match read_frame(&mut read).await {
+                Ok(frame) => {
+                    if frame_tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = frame_tx.send(Err(())).await;
+                    break;
+                }
+            }
+        }
+    });
+    let mut pause = hub.pause_rx.clone();
+    let mut shutdown = hub.shutdown.clone();
+    let mut last_rx = Instant::now();
+    let mut ping = tokio::time::interval(Duration::from_secs(20));
+    let result = loop {
+        if let Some(since) = fetch.waiting {
+            if since.elapsed() > Duration::from_secs(15) {
+                break Err(NetError::Msg("block request timed out"));
+            }
+        }
+        let mut write_failed = false;
+        for message in local.drain(..) {
+            if write_message(&mut write, &message).await.is_err() {
+                write_failed = true;
+                break;
+            }
+        }
+        if write_failed {
+            break Err(NetError::Msg("write"));
+        }
+        tokio::select! {
+            incoming = frame_rx.recv() => {
+                let Some(incoming) = incoming else { break Ok(()) };
+                let Ok(frame) = incoming else {
+                    let mut stats = hub.stats.lock().await;
+                    stats.bad_frames += 1;
+                    break Err(NetError::Msg("peer frame"));
+                };
+                last_rx = Instant::now();
+                match decode(&frame) {
+                    Ok(message) => {
+                        let handled = on_message(&hub, peer_id, &mut fetch, message).await;
+                        if handled.ban {
+                            break Err(NetError::Msg("peer banned"));
+                        }
+                        local = handled.outgoing;
+                        if handled.announce {
+                            announce(&hub).await;
+                        }
+                    }
+                    Err(_) => {
+                        if penalize(&hub, peer_id, 20).await {
+                            break Err(NetError::Msg("peer banned"));
+                        }
+                        break Err(NetError::Msg("message"));
+                    }
+                }
+            }
+            outgoing = out_rx.recv() => {
+                let Some(message) = outgoing else { break Ok(()) };
+                if write_message(&mut write, &message).await.is_err() {
+                    break Err(NetError::Msg("write"));
+                }
+            }
+            _ = ping.tick() => {
+                if last_rx.elapsed() > Duration::from_secs(60) {
+                    break Err(NetError::Msg("peer silent"));
+                }
+                let _ = write_message(&mut write, &Message::Ping(ping_nonce())).await;
+            }
+            result = pause.changed() => {
+                if result.is_err() || *pause.borrow() {
+                    break Ok(());
+                }
+            }
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break Ok(());
+                }
+            }
+        }
+    };
+    reader.abort();
+    {
+        let mut peers = hub.peers.lock().await;
+        if peers
+            .connected
+            .get(&inserted)
+            .is_some_and(|link| link.remote == remote && link.outbound == outbound)
+        {
+            peers.connected.remove(&inserted);
+        }
+    }
+    result
+}
+
+struct Handled {
+    outgoing: Vec<Message>,
+    announce: bool,
+    ban: bool,
+}
+
+async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Message) -> Handled {
+    let mut handled = Handled {
+        outgoing: Vec::new(),
+        announce: false,
+        ban: false,
+    };
+    match message {
+        Message::Hello(hello) => {
+            remember_tip(hub, peer_id, hello.height, hello.work, hello.tip).await;
+            handled.outgoing = consider_sync(hub, fetch, hello.height, hello.work, hello.tip).await;
+        }
+        Message::Tip { id, height, work } => {
+            remember_tip(hub, peer_id, height, work, id).await;
+            handled.outgoing = consider_sync(hub, fetch, height, work, id).await;
+        }
+        Message::GetHeaders { from_height, max } => {
+            let chain = hub.chain.lock().await;
+            let headers = chain.headers_from(from_height.max(1), usize::from(max).min(64));
+            handled.outgoing.push(Message::Headers(headers));
+        }
+        Message::Headers(headers) => match accept_headers(hub, fetch, &headers).await {
+            Ok(next) => handled.outgoing = next,
+            Err(()) => handled.ban = penalize(hub, peer_id, 20).await,
+        },
+        Message::GetBlocks(ids) => {
+            let chain = hub.chain.lock().await;
+            for id in ids.into_iter().take(4) {
+                if let Some(bytes) = chain.block_bytes(id) {
+                    handled.outgoing.push(Message::Block(bytes));
+                }
+            }
+        }
+        Message::Block(bytes) => {
+            fetch.waiting = None;
+            let outcome = {
+                let mut chain = hub.chain.lock().await;
+                let mut pool = hub.pool.lock().await;
+                match chain.ingest(bytes, Some(unix_now())) {
+                    Ok(outcome) => {
+                        pool.revalidate(chain.state());
+                        let _ = pool.store(&hub.home);
+                        Some(outcome)
+                    }
+                    Err(ChainError::Future) => None,
+                    Err(ChainError::Consensus("duplicate block")) => None,
+                    Err(_) => {
+                        drop(pool);
+                        drop(chain);
+                        let mut stats = hub.stats.lock().await;
+                        stats.invalid_blocks += 1;
+                        handled.ban = true;
+                        None
+                    }
+                }
+            };
+            if handled.ban {
+                handled.ban = penalize(hub, peer_id, 20).await;
+            } else if outcome.is_some() {
+                let _ = hub.peers.lock().await.scores.entry(peer_id).or_insert(0);
+                fetch.rounds = 0;
+                if let Some(outcome) = outcome {
+                    fetch.queued.retain(|id| *id != outcome.id);
+                    handled.announce = outcome.became_canonical;
+                }
+                if fetch.queued.is_empty() {
+                    let peers = hub.peers.lock().await;
+                    if let Some(link) = peers.connected.get(&peer_id) {
+                        let height = link.height;
+                        let work = link.work.to_bytes();
+                        let tip = link.tip;
+                        drop(peers);
+                        handled
+                            .outgoing
+                            .extend(consider_sync(hub, fetch, height, work, tip).await);
+                    }
+                } else if let Some(request) = next_blocks(fetch) {
+                    handled.outgoing.push(request);
+                }
+            }
+        }
+        Message::TxInv(ids) => {
+            let pool = hub.pool.lock().await;
+            let missing: Vec<HashPair> = ids
+                .into_iter()
+                .filter(|id| !pool.contains(*id))
+                .take(8)
+                .collect();
+            if !missing.is_empty() {
+                handled.outgoing.push(Message::GetTx(missing));
+            }
+        }
+        Message::GetTx(ids) => {
+            let pool = hub.pool.lock().await;
+            for id in ids.into_iter().take(8) {
+                if let Some(bytes) = pool.get(id) {
+                    handled.outgoing.push(Message::Tx(bytes.to_vec()));
+                }
+            }
+        }
+        Message::Tx(bytes) => {
+            let admitted = {
+                let chain = hub.chain.lock().await;
+                let mut pool = hub.pool.lock().await;
+                pool.admit(chain.state(), &bytes)
+            };
+            match admitted {
+                Ok(id) => {
+                    let _ = hub.pool.lock().await.store(&hub.home);
+                    gossip(hub, Message::TxInv(vec![id]), Some(peer_id)).await;
+                }
+                Err(Reject::Invalid) => {
+                    hub.stats.lock().await.invalid_txs += 1;
+                    let mut peers = hub.peers.lock().await;
+                    let count = peers.invalid_tx.entry(peer_id).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count >= 8 {
+                        handled.ban = peers.penalize(peer_id, 20);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        Message::Ping(nonce) => handled.outgoing.push(Message::Pong(nonce)),
+        Message::Pong(_) => {}
+        Message::Peers(peers) => {
+            let mut seeds = hub.seeds.lock().await;
+            for announced in peers {
+                if let Some(seed) = seeds
+                    .iter_mut()
+                    .find(|seed| seed.peer_id == announced.peer_id)
+                {
+                    seed.host = announced.host;
+                    seed.port = announced.port;
+                }
+            }
+        }
+    }
+    handled
+}
+
+async fn accept_headers(
+    hub: &Hub,
+    fetch: &mut Fetch,
+    headers: &[Vec<u8>],
+) -> Result<Vec<Message>, ()> {
+    if headers.len() > 64 {
+        return Err(());
+    }
+    let chain = hub.chain.lock().await;
+    let mut previous_id: Option<HashPair> = None;
+    for raw in headers {
+        if raw.len() != HEADER_LEN {
+            return Err(());
+        }
+        let Some(meta) = parse_header(raw) else {
+            return Err(());
+        };
+        if let Some(expected) = previous_id {
+            if meta.previous != expected {
+                return Err(());
+            }
+        }
+        let follows_batch = previous_id == Some(meta.previous);
+        let known = follows_batch
+            || meta.previous == chain.genesis_id()
+            || chain.block_bytes(meta.previous).is_some();
+        previous_id = Some(meta.id);
+        if !known {
+            drop(chain);
+            let mut out = next_blocks(fetch).into_iter().collect::<Vec<_>>();
+            if meta.height > 1 && fetch.rounds < MAX_HEADER_ROUNDS {
+                fetch.rounds += 1;
+                out.push(Message::GetHeaders {
+                    from_height: meta.height.saturating_sub(64).max(1),
+                    max: 64,
+                });
+            }
+            return Ok(out);
+        }
+        if chain.block_bytes(meta.id).is_none() && fetch.queued.len() < MAX_QUEUED_BLOCKS {
+            fetch.queued.push_back(meta.id);
+        }
+    }
+    Ok(next_blocks(fetch).into_iter().collect())
+}
+
+fn next_blocks(fetch: &mut Fetch) -> Option<Message> {
+    let ids: Vec<HashPair> = fetch.queued.iter().take(4).copied().collect();
+    if ids.is_empty() {
+        return None;
+    }
+    fetch.waiting = Some(Instant::now());
+    Some(Message::GetBlocks(ids))
+}
+
+async fn consider_sync(
+    hub: &Hub,
+    fetch: &mut Fetch,
+    _height: u64,
+    work: [u8; 64],
+    tip: HashPair,
+) -> Vec<Message> {
+    if fetch.rounds >= MAX_HEADER_ROUNDS {
+        return Vec::new();
+    }
+    let chain = hub.chain.lock().await;
+    if !chain.prefers(Work::from_bytes(work), tip) {
+        return Vec::new();
+    }
+    if chain.block_bytes(tip).is_some() {
+        return Vec::new();
+    }
+    fetch.rounds += 1;
+    vec![Message::GetHeaders {
+        from_height: chain.height().saturating_add(1).max(1),
+        max: 64,
+    }]
+}
+
+async fn remember_tip(hub: &Hub, peer_id: HashPair, height: u64, work: [u8; 64], tip: HashPair) {
+    if let Some(link) = hub.peers.lock().await.connected.get_mut(&peer_id) {
+        link.height = height;
+        link.work = Work::from_bytes(work);
+        link.tip = tip;
+    }
+}
+
+async fn check_hello(
+    hub: &Hub,
+    hello: &Hello,
+    binding: &ChannelBinding,
+    expected: Option<&Seed>,
+) -> Result<HashPair, NetError> {
+    if hello.version != PROTOCOL_VERSION {
+        return Err(NetError::Msg("protocol version"));
+    }
+    let (network, genesis) = {
+        let chain = hub.chain.lock().await;
+        (chain.view().network_id, chain.genesis_id())
+    };
+    if hello.network_id != network {
+        return Err(NetError::Msg("network id"));
+    }
+    if hello.genesis != genesis {
+        return Err(NetError::Msg("genesis"));
+    }
+    let peer_id = verify_binding(
+        &hello.peer_pk,
+        &binding.exporter_peer,
+        &binding.peer_cert,
+        &hello.peer_sig,
+    )?;
+    if let Some(seed) = expected {
+        if seed.peer_id != peer_id || seed.cert_der != binding.peer_cert {
+            return Err(NetError::Msg("peer pin"));
+        }
+    } else {
+        let seeds = hub.seeds.lock().await;
+        let pinned = seeds
+            .iter()
+            .any(|seed| seed.peer_id == peer_id && seed.cert_der == binding.peer_cert);
+        if !pinned {
+            return Err(NetError::Msg("peer pin"));
+        }
+    }
+    Ok(peer_id)
+}
+
+async fn reject_hello(hub: &Hub) {
+    hub.stats.lock().await.rejected_hellos += 1;
+}
+
+async fn penalize(hub: &Hub, id: HashPair, amount: i32) -> bool {
+    hub.peers.lock().await.penalize(id, amount)
+}
+
+async fn announce(hub: &Hub) {
+    let (id, height, work) = {
+        let chain = hub.chain.lock().await;
+        (chain.tip_id(), chain.height(), chain.work_bytes())
+    };
+    gossip(hub, Message::Tip { id, height, work }, None).await;
+}
+
+async fn gossip(hub: &Hub, message: Message, except: Option<HashPair>) {
+    let peers = hub.peers.lock().await;
+    for (id, link) in &peers.connected {
+        if Some(*id) == except {
+            continue;
+        }
+        let _ = link.tx.try_send(message.clone());
+    }
+}
+
+async fn write_message<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    message: &Message,
+) -> Result<(), NetError> {
+    let bytes = encode(message).map_err(|_| NetError::Msg("encode"))?;
+    timeout(Duration::from_secs(10), write_frame(write, &bytes))
+        .await
+        .map_err(|_| NetError::Msg("write timeout"))?
+        .map_err(NetError::Io)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn ping_nonce() -> u64 {
+    let mut bytes = [0u8; 8];
+    let _ = fill_random(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
+fn shuffle<T>(items: &mut [T]) {
+    for index in (1..items.len()).rev() {
+        let mut bytes = [0u8; 8];
+        if fill_random(&mut bytes).is_err() {
+            return;
+        }
+        let pick = (u64::from_le_bytes(bytes) as usize) % (index + 1);
+        items.swap(index, pick);
+    }
+}
+
+struct HandshakeSlot<'a> {
+    hub: &'a Hub,
+}
+
+impl<'a> HandshakeSlot<'a> {
+    fn enter(hub: &'a Hub) -> Result<Self, NetError> {
+        let current = hub.handshakes.fetch_add(1, AtomicOrdering::Relaxed);
+        if current >= MAX_HANDSHAKES {
+            hub.handshakes.fetch_sub(1, AtomicOrdering::Relaxed);
+            return Err(NetError::Msg("handshake limit"));
+        }
+        Ok(Self { hub })
+    }
+}
+
+impl Drop for HandshakeSlot<'_> {
+    fn drop(&mut self) {
+        self.hub.handshakes.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+fn load_seeds(home: &Path) -> Result<Vec<Seed>, NetError> {
+    let path = home.join("seeds.txt");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path)?;
+    let mut seeds = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((addr, peer_hex)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((host, port)) = rpc::split_host_port(addr) else {
+            continue;
+        };
+        let Ok(peer_id) = rpc::parse_peer_id(peer_hex) else {
+            continue;
+        };
+        let cert_path = home
+            .join("pins")
+            .join(format!("{}.cert", hex_encode(peer_id.as_bytes())));
+        let Ok(cert_der) = fs::read(&cert_path) else {
+            continue;
+        };
+        seeds.push(Seed {
+            host: host.to_string(),
+            port,
+            peer_id,
+            cert_der,
+        });
+    }
+    Ok(seeds)
+}
+
+fn write_seeds(home: &Path, seeds: &[Seed]) -> Result<(), NetError> {
+    let pin_dir = home.join("pins");
+    fs::create_dir_all(&pin_dir)?;
+    let mut text = String::new();
+    for seed in seeds {
+        let hex = hex_encode(seed.peer_id.as_bytes());
+        fs::write(pin_dir.join(format!("{hex}.cert")), &seed.cert_der)?;
+        text.push_str(&format!("{}:{} {hex}\n", seed.host, seed.port));
+    }
+    fs::write(home.join("seeds.txt"), text)?;
+    Ok(())
+}
+
+pub async fn hello_with_binding(hub: &Hub, exporter: &[u8]) -> Result<Message, NetError> {
+    let (network, genesis, tip, height, work) = {
+        let chain = hub.chain.lock().await;
+        (
+            chain.view().network_id,
+            chain.genesis_id(),
+            chain.tip_id(),
+            chain.height(),
+            chain.work_bytes(),
+        )
+    };
+    let signature = hub
+        .identity
+        .sign_binding(exporter, hub.identity.cert_der())?;
+    Ok(Message::Hello(Hello {
+        version: PROTOCOL_VERSION,
+        network_id: network,
+        genesis,
+        tip,
+        height,
+        work,
+        peer_pk: hub.identity.public_key().to_vec(),
+        peer_sig: signature,
+        listen_port: hub.listen_port.load(AtomicOrdering::Relaxed) as u16,
+    }))
+}

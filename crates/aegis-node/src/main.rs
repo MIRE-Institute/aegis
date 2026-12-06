@@ -1,7 +1,7 @@
 //! Devnet operator CLI.
 //!
-//! This binary talks to a local ledger directory. It has no peer transport,
-//! no RPC, and no verifier-bypass flag. Ledger rejections exit 2.
+//! Ledger commands talk to a local directory. `net run` is the peer process.
+//! It has no verifier-bypass flag. Ledger rejections exit 2.
 
 #![forbid(unsafe_code)]
 
@@ -50,7 +50,7 @@ enum CliError {
 #[command(
     name = "aegis",
     version,
-    about = "Aegis local devnet ledger. Units are valueless. This is not a peer node."
+    about = "Aegis devnet ledger. Units are valueless. `net run` speaks to peers."
 )]
 struct Cli {
     #[arg(long)]
@@ -81,6 +81,10 @@ enum Command {
     Chain {
         #[command(subcommand)]
         cmd: ChainCmd,
+    },
+    Net {
+        #[command(subcommand)]
+        cmd: NetCmd,
     },
 }
 
@@ -248,6 +252,31 @@ enum ChainCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum NetCmd {
+    /// Create or print the transport peer id. This key is not an account vault.
+    Id,
+    /// Copy genesis and the height-0 snapshot into a new home.
+    Bootstrap {
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Listen, dial pinned peers, and serve loopback RPC.
+    Run {
+        #[arg(long, default_value = "0.0.0.0:7443")]
+        listen: std::net::SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:9732")]
+        rpc: std::net::SocketAddr,
+        /// Bind RPC on a non-loopback address. Admin routes still require the token.
+        #[arg(long)]
+        rpc_public: bool,
+        #[arg(long)]
+        mine: bool,
+        #[arg(long, default_value_t = 2000)]
+        mine_interval_ms: u64,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum AlgoArg {
     Mldsa65,
@@ -270,6 +299,44 @@ fn run() -> Result<(), CliError> {
         Command::Transfer(args) => transfer(&cli.home, args),
         Command::Tx { cmd } => tx(&cli.home, cmd),
         Command::Chain { cmd } => chain(&cli.home, cmd),
+        Command::Net { cmd } => net(&cli.home, cmd),
+    }
+}
+
+fn net(home: &Path, cmd: NetCmd) -> Result<(), CliError> {
+    match cmd {
+        NetCmd::Id => {
+            let id = aegis_network::peer_identity(home).map_err(show)?;
+            println!("peer_id: {id}");
+            println!("cert: {}", aegis_network::cert_path(home).display());
+            Ok(())
+        }
+        NetCmd::Bootstrap { from } => {
+            aegis_network::bootstrap(&from, home).map_err(show)?;
+            println!("result: accepted");
+            println!("home: {}", home.display());
+            Ok(())
+        }
+        NetCmd::Run {
+            listen,
+            rpc,
+            rpc_public,
+            mine,
+            mine_interval_ms,
+        } => {
+            let cfg = aegis_network::NetConfig {
+                home: home.to_path_buf(),
+                listen,
+                rpc,
+                rpc_public,
+                seeds: Vec::new(),
+                mine,
+                mine_interval: std::time::Duration::from_millis(mine_interval_ms),
+                shutdown: None,
+                bound: None,
+            };
+            aegis_network::run_blocking(cfg).map_err(show)
+        }
     }
 }
 

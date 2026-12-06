@@ -29,3 +29,5 @@ Account and transfer commands mine one block after the transaction passes a prec
 Recovery finalization is checked against the height the command sees. After initiation is mined at height H, the unlock is H+1440. `chain mine --blocks 1439` leaves height H+1439, and finalize is rejected before it can mine. One more block reaches H+1440, and finalize then mines.
 
 Vault names are `[A-Za-z0-9_-]{1,64}`. Files live in `<home>/vaults`. Passphrases are read from a file so they are not process arguments. A trailing newline is stripped.
+
+`aegis net id` writes a transport identity under the home directory. That key is not an account vault. `aegis net bootstrap --from <existing>` copies genesis and the height-0 snapshot into a new home. `aegis net run` listens for pinned peers and serves loopback RPC. Pins are `seeds.txt` plus `pins/<peer-id>.cert`. The devnet target note still applies. Details are in `docs/adr/0013-devnet-transport.md` and `deploy/devnet/README.md`.

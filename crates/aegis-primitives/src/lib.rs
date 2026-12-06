@@ -57,6 +57,8 @@ pub mod domain {
     pub const POW: u16 = 14;
     /// Binds a Merkle root to its leaf count. Not an internal node.
     pub const MERKLE_COUNT: u16 = 15;
+    /// Transport peer identity. Not an account key and not a block id.
+    pub const PEER: u16 = 16;
 }
 
 /// Pre-genesis devnet identifier. It is an input to genesis, not a truncation
