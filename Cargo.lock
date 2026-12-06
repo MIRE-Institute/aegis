@@ -13,6 +13,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aegis-chain"
+version = "0.1.0"
+dependencies = [
+ "aegis-codec",
+ "aegis-crypto",
+ "aegis-ledger",
+ "aegis-policy",
+ "aegis-primitives",
+ "aegis-state",
+ "aegis-storage",
+ "aegis-tree",
+ "sha3 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "aegis-codec"
 version = "0.1.0"
 dependencies = [
@@ -53,12 +69,13 @@ dependencies = [
 name = "aegis-node"
 version = "0.1.0"
 dependencies = [
+ "aegis-chain",
+ "aegis-codec",
  "aegis-crypto",
  "aegis-ledger",
  "aegis-policy",
  "aegis-primitives",
  "aegis-state",
- "aegis-storage",
  "aegis-wallet",
  "clap",
  "zeroize",
@@ -89,6 +106,7 @@ dependencies = [
  "aegis-crypto",
  "aegis-policy",
  "aegis-primitives",
+ "aegis-tree",
  "thiserror",
 ]
 
@@ -96,6 +114,7 @@ dependencies = [
 name = "aegis-storage"
 version = "0.1.0"
 dependencies = [
+ "aegis-codec",
  "aegis-policy",
  "aegis-primitives",
  "aegis-state",
@@ -112,6 +131,15 @@ dependencies = [
  "aegis-primitives",
  "aegis-state",
  "aegis-storage",
+]
+
+[[package]]
+name = "aegis-tree"
+version = "0.1.0"
+dependencies = [
+ "aegis-codec",
+ "aegis-crypto",
+ "aegis-primitives",
 ]
 
 [[package]]

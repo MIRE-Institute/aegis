@@ -2,8 +2,8 @@
 //!
 //! Signature checks happen here, after structural and balance checks and
 //! before any effect. Failed application leaves the caller's state unchanged
-//! because effects run on a clone. The devnet height harness is not consulted
-//! except by reading [`aegis_state::LedgerState::height`].
+//! because effects run on a clone. Block height is the height stored on the
+//! state. Transactions do not advance it.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,9 @@ mod genesis;
 mod transition;
 mod tx;
 
-pub use genesis::{establish, link, Established, GenesisSpec, GenesisView};
+pub use genesis::{
+    establish, link, serialize_genesis, ConsensusParams, Established, GenesisSpec, GenesisView,
+};
 pub use transition::{
     apply, prepare, required_signers, seal_prepared, ApplyOutcome, Draft, PreparedTx,
 };

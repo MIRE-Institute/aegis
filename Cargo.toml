@@ -11,6 +11,8 @@ members = [
     "crates/aegis-wallet",
     "crates/aegis-node",
     "crates/aegis-testkit",
+    "crates/aegis-tree",
+    "crates/aegis-chain",
 ]
 
 [workspace.package]
@@ -29,6 +31,8 @@ aegis-state = { path = "crates/aegis-state" }
 aegis-ledger = { path = "crates/aegis-ledger" }
 aegis-storage = { path = "crates/aegis-storage" }
 aegis-wallet = { path = "crates/aegis-wallet" }
+aegis-tree = { path = "crates/aegis-tree" }
+aegis-chain = { path = "crates/aegis-chain" }
 thiserror = "2"
 sha2 = "0.10"
 sha3 = "0.10"

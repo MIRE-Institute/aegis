@@ -19,9 +19,13 @@ aegis --home "$H" transfer --from "$B" --to "$TREASURY" --amount 100 \
 aegis --home "$H" tx submit --file tx.bin
 aegis --home "$H" transfer --from "$B" --to "$TREASURY" --amount 1 \
   --spend-mldsa ... --spend-slh ... --passphrase-file "$P" --omit-family slh
-aegis --home "$H" chain advance-height --by 1440
+aegis --home "$H" chain mine --blocks 1440
 ```
 
-`--omit-family slh` builds a transaction signed only by ML-DSA. Apply rejects it. `--no-submit` writes a signed transaction without applying it, which is how a later rotation test keeps an old-policy signature. `chain advance-height` prints that the movement is a local harness, not proof of work.
+Account and transfer commands mine one block after the transaction passes a precheck at the next height. `--no-mine` puts the transaction in `pool.bin` and does not mine. `--no-submit` writes a signed transaction and does neither. `tx submit` checks the transaction and pools it; it does not mine, which is why a replay of an already mined transaction is rejected and does not produce a block.
+
+`--omit-family slh` builds a transaction signed only by ML-DSA. The precheck rejects it before a block is mined. `chain mine` prints that the devnet target is the maximum. That is not hashpower security and not finality. A reorg deeper than 100 blocks prints a warning and does not change fork choice.
+
+Recovery finalization is checked against the height the command sees. After initiation is mined at height H, the unlock is H+1440. `chain mine --blocks 1439` leaves height H+1439, and finalize is rejected before it can mine. One more block reaches H+1440, and finalize then mines.
 
 Vault names are `[A-Za-z0-9_-]{1,64}`. Files live in `<home>/vaults`. Passphrases are read from a file so they are not process arguments. A trailing newline is stripped.

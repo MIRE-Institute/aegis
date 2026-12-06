@@ -1,0 +1,13 @@
+[package]
+name = "aegis-tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Sorted binary Merkle tree for Aegis state and transaction roots"
+
+[dependencies]
+aegis-primitives.workspace = true
+aegis-codec.workspace = true
+aegis-crypto.workspace = true

@@ -145,13 +145,13 @@ expect_reject "$AEGIS" --home "$HOME_DIR" transfer \
   --spend-mldsa account-spend2-mldsa --spend-slh account-spend2-slh \
   --passphrase-file "$PASS"
 
-run "$AEGIS" --home "$HOME_DIR" chain advance-height --by 1439
+run "$AEGIS" --home "$HOME_DIR" chain mine --blocks 1439
 expect_reject "$AEGIS" --home "$HOME_DIR" account finalize-recovery \
   --subject "$ACCOUNT_B" \
   --recovery-mldsa account-recovery-mldsa --recovery-slh account-recovery-slh \
   --new-spend-mldsa recovery-spend-mldsa --new-spend-slh recovery-spend-slh \
   --passphrase-file "$PASS"
-run "$AEGIS" --home "$HOME_DIR" chain advance-height --by 1
+run "$AEGIS" --home "$HOME_DIR" chain mine --blocks 1
 run "$AEGIS" --home "$HOME_DIR" account finalize-recovery \
   --subject "$ACCOUNT_B" \
   --recovery-mldsa account-recovery-mldsa --recovery-slh account-recovery-slh \

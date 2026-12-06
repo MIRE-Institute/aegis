@@ -10,7 +10,7 @@ The abstract model in `aegis-testkit` also checks the unpublished 2-of-3 predica
 
 ## What this milestone does not enforce
 
-- Agreement between two machines. There is no network and no proof of work.
+- Agreement between two machines. There is no network. Local devnet proof of work uses the maximum target, so it is not hashpower security and not finality.
 - Availability after one family is lost. 2-of-2 fails closed.
 - Safety against an adversary who can sign for every required family, or who controls the wallet host.
 - Safety against a rewritten local database. The state file's hash detects accidents, not a malicious disk.

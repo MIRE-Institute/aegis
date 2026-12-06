@@ -27,6 +27,14 @@ pub const MAX_EXPIRY_WINDOW: u64 = 1440;
 pub const MAX_POLICY_KEYS: usize = 8;
 pub const MAX_WITNESSES: usize = 16;
 pub const MAX_TX_BYTES: usize = 256 * 1024;
+pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+/// Provisional devnet block interval. Not a promise of wall-clock time.
+pub const DEVNET_BLOCK_INTERVAL: u64 = 60;
+/// aserti3-2d half-life used by Bitcoin Cash. The formula is unchanged.
+pub const ASERT_HALF_LIFE: u64 = 172_800;
+pub const COINBASE_MATURITY: u64 = 100;
+/// Fixed devnet genesis timestamp so difficulty tests do not read the clock.
+pub const DEVNET_GENESIS_TIME: u64 = 1_700_000_000;
 pub const MAX_PK_LEN: usize = 2592;
 pub const MAX_SIG_LEN: usize = 16224;
 
@@ -45,6 +53,10 @@ pub mod domain {
     pub const POLICY_BIND: u16 = 11;
     pub const REGISTRY: u16 = 12;
     pub const GENESIS: u16 = 13;
+    /// SHA3-384 proof-of-work preimage. Not a block id.
+    pub const POW: u16 = 14;
+    /// Binds a Merkle root to its leaf count. Not an internal node.
+    pub const MERKLE_COUNT: u16 = 15;
 }
 
 /// Pre-genesis devnet identifier. It is an input to genesis, not a truncation

@@ -5,7 +5,7 @@
 
 ## Context
 
-Account ids must not be chosen by the creator, authorization must be replaceable, and recovery must not let a compromised spend policy erase the recovery keys. M1 has no blocks, so the recovery delay needs an explicit height input that is not pretended to be proof of work.
+Account ids must not be chosen by the creator, authorization must be replaceable, and recovery must not let a compromised spend policy erase the recovery keys. The recovery delay is a block height, not a clock and not finality.
 
 ## Decision
 
@@ -17,13 +17,13 @@ M1 fee payment comes from the subject account. There is no sponsor. The devnet g
 
 Recovery timelock is the genesis field `timelock`, set to 1440 by the devnet CLI. Finalization requires `height >= unlock_height`. While frozen, transfers and rotations are rejected. Cancellation clears the pending spend policy and unfreezes. Finalization installs that exact policy.
 
-`LedgerState::harness_advance_height` moves the local height counter. It is not a block and not proof of work. The CLI prints that on every advance. M2 replaces the harness with block height.
+Block execution calls `advance_for_block`, which matures eligible coinbase credits and then increases height by exactly one. The node does not expose a jump-by-N height command. `chain mine` builds blocks. An empty loop of `advance_for_block` in a unit test is a height walk, not a mined chain. The signature scenario uses that walk; the chain tests mine real blocks.
 
 ## Consequences
 
 - Zero devnet fees make the walkthrough balances exact. They are not a mainnet fee policy.
 - The Rust `effect_*` methods mutate state without checking signatures. The node calls `aegis_ledger::apply`, which verifies witnesses first. The library is not a capability boundary.
-- Rewriting a local `state.bin` and recomputing its commitment forges balances on that machine. M1 has no authenticated history.
+- Rewriting the local tip and its blocks forges history on that machine when the devnet target is the maximum. The tip commitment detects a torn write. It does not authenticate the disk.
 
 ## Blockers
 

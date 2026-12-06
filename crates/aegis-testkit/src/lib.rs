@@ -120,8 +120,8 @@ mod scenario {
 
     use aegis_crypto::{MlDsaKey, SlhKey};
     use aegis_ledger::{
-        apply, establish, link, prepare, seal_prepared, signing_message, Draft, GenesisSpec,
-        LedgerError, PreparedTx, Witness,
+        apply, establish, link, prepare, seal_prepared, signing_message, ConsensusParams, Draft,
+        GenesisSpec, LedgerError, PreparedTx, Witness,
     };
     use aegis_policy::Policy;
     use aegis_primitives::{AlgorithmId, Amount, HashPair, Role, DEVNET_NETWORK_ID};
@@ -260,6 +260,7 @@ mod scenario {
             spend,
             recovery,
             pops,
+            consensus: ConsensusParams::devnet(),
         })
         .unwrap();
         let mut state = established.state;
@@ -395,7 +396,11 @@ mod scenario {
             },
         );
         assert_eq!(early.unwrap_err(), LedgerError::Timelock);
-        state.harness_advance_height(DEVNET_TIMELOCK).unwrap();
+        // Empty height steps. The signature scenario does not grind proof of work.
+        // Competing-chain tests in aegis-chain mine real blocks.
+        for _ in 0..DEVNET_TIMELOCK {
+            state.advance_for_block().unwrap();
+        }
         let finalize = prepare(
             &state,
             Draft::FinalizeRecovery {
@@ -417,7 +422,7 @@ mod scenario {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("aegis-m1-{nanos}"));
         let store = Store::create(&dir, &established.genesis_bytes, &state).unwrap();
-        let (_reopened, genesis_bytes, loaded) = Store::open(&dir).unwrap();
+        let (_reopened, genesis_bytes, loaded, _tip) = Store::open(&dir).unwrap();
         link(&genesis_bytes, &loaded).unwrap();
         assert_eq!(loaded.encode().unwrap(), state.encode().unwrap());
         drop(store);

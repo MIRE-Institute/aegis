@@ -19,15 +19,17 @@ Domain separation for every consensus hash is `u16 domain || u32 length || paylo
 | 2 | single-policy id |
 | 3 | transaction intent id |
 | 4 | witness id (full signed transaction) |
-| 5 | Merkle leaf (defined, unused until M2) |
-| 6 | Merkle internal node (defined, unused until M2) |
-| 7 | empty Merkle tree (defined, unused until M2) |
-| 8 | block id (defined, unused until M2) |
+| 5 | Merkle leaf |
+| 6 | Merkle internal node |
+| 7 | empty Merkle tree |
+| 8 | block id |
 | 9 | state commitment |
 | 10 | key id |
 | 11 | spend/recovery policy bind |
 | 12 | algorithm registry |
 | 13 | genesis manifest |
+| 14 | SHA3-384 proof-of-work preimage, not a block id |
+| 15 | Merkle root bound to its leaf count |
 
 The signed message is not a hash domain. It is `u16 role || canonical intent bytes` (or the genesis descriptor for enrollment proofs), signed under context `AEGIS-V1`. The role is outside the intent so every witness can sign the same intent bytes while a spend signature cannot be replayed as a recovery signature.
 
@@ -36,8 +38,8 @@ Intent field order: protocol version, network id, operation, subject, nonce, pol
 ## Consequences
 
 - Cross-language verifiers can reimplement this document without sharing Rust types.
-- Merkle and block domains are reserved so later commits do not reuse tags.
-- The M1 encoding is allowed to change before a public testnet, and such a change requires a protocol version bump.
+- Merkle, block, proof-of-work, and count domains are assigned and must not be reused.
+- Genesis manifests now append the consensus parameters from ADR 0012. Transaction protocol version stays 1 because no public genesis exists. An older local `genesis.bin` will not decode. A public-testnet encoding change still requires a protocol version bump.
 
 ## Blockers
 

@@ -22,5 +22,5 @@ The network id is the 32-byte constant `AEGIS-DEVNET-NETWORK-ID-V1!!!!!!`. It is
 
 ## Blockers
 
-- Hash-tree and proof-of-work composition are M2 review items.
+- The Merkle tree and the SHA3-384 proof of work are specified in ADR 0010 and ADR 0011. The proof of work is not a dual hash, and that remains a mainnet blocker.
 - Mainnet human-readable parts and network ids are not chosen.

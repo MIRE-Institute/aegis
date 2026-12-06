@@ -9,18 +9,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use aegis_chain::Chain;
+use aegis_codec::{Decoder, Encoder};
 use aegis_crypto::algorithm_info;
 use aegis_ledger::{
-    apply, establish, link, prepare, seal_prepared, signing_message, Draft, GenesisSpec,
+    apply, establish, prepare, seal_prepared, signing_message, ConsensusParams, Draft, GenesisSpec,
     PreparedTx, Witness,
 };
 use aegis_policy::Policy;
 use aegis_primitives::{
-    decode_account, encode_account, AlgorithmId, Amount, Family, HashPair, Role, DEVNET_HRP,
-    DEVNET_NETWORK_ID,
+    decode_account, encode_account, hex_encode, AlgorithmId, Amount, Family, HashPair, Role,
+    DEVNET_HRP, DEVNET_NETWORK_ID, MAX_TX_BYTES,
 };
 use aegis_state::{descriptor, FeeSchedule, LedgerState, Status, DEVNET_TIMELOCK};
-use aegis_storage::Store;
 use aegis_wallet::{generate_and_write, open_vault, OpenedVault};
 use clap::{Parser, Subcommand, ValueEnum};
 use zeroize::Zeroizing;
@@ -134,6 +135,8 @@ enum AccountCmd {
         funding_slh: String,
         #[arg(long)]
         passphrase_file: PathBuf,
+        #[arg(long)]
+        no_mine: bool,
     },
     Show {
         #[arg(long)]
@@ -153,6 +156,8 @@ enum AccountCmd {
         new_slh: String,
         #[arg(long)]
         passphrase_file: PathBuf,
+        #[arg(long)]
+        no_mine: bool,
     },
     InitiateRecovery {
         #[arg(long)]
@@ -167,6 +172,8 @@ enum AccountCmd {
         new_spend_slh: String,
         #[arg(long)]
         passphrase_file: PathBuf,
+        #[arg(long)]
+        no_mine: bool,
     },
     FinalizeRecovery {
         #[arg(long)]
@@ -181,6 +188,8 @@ enum AccountCmd {
         new_spend_slh: String,
         #[arg(long)]
         passphrase_file: PathBuf,
+        #[arg(long)]
+        no_mine: bool,
     },
     CancelRecovery {
         #[arg(long)]
@@ -191,6 +200,8 @@ enum AccountCmd {
         recovery_slh: String,
         #[arg(long)]
         passphrase_file: PathBuf,
+        #[arg(long)]
+        no_mine: bool,
     },
 }
 
@@ -213,6 +224,8 @@ struct TransferArgs {
     #[arg(long)]
     no_submit: bool,
     #[arg(long)]
+    no_mine: bool,
+    #[arg(long)]
     omit_family: Option<FamilyArg>,
     #[arg(long, default_value_t = 128)]
     expiry_offset: u64,
@@ -229,9 +242,9 @@ enum TxCmd {
 #[derive(Subcommand)]
 enum ChainCmd {
     Status,
-    AdvanceHeight {
-        #[arg(long)]
-        by: u64,
+    Mine {
+        #[arg(long, default_value_t = 1)]
+        blocks: u64,
     },
 }
 
@@ -318,9 +331,11 @@ fn devnet(home: &Path, cmd: DevnetCmd) -> Result<(), CliError> {
                 spend,
                 recovery,
                 pops,
+                consensus: ConsensusParams::devnet(),
             })
             .map_err(show)?;
-            Store::create(home, &established.genesis_bytes, &established.state).map_err(show)?;
+            Chain::initialize(home, &established.genesis_bytes, &established.state)
+                .map_err(show)?;
             println!("result: accepted");
             println!("network_id: {DEVNET_NETWORK_ID}");
             println!(
@@ -330,8 +345,10 @@ fn devnet(home: &Path, cmd: DevnetCmd) -> Result<(), CliError> {
             println!("supply_atomic: {allocation}");
             println!("timelock_blocks: {DEVNET_TIMELOCK}");
             println!("fee_schedule: zero");
+            println!("subsidy_atomic: 0");
             println!("note: devnet units are valueless and must not be described as money");
-            println!("note: local height is a harness, not proof of work");
+            println!("note: devnet proof-of-work target is the maximum; this is not hashpower security and not finality");
+            println!("note: a local operator can rewrite this disk; the easy target does not authenticate it");
             Ok(())
         }
     }
@@ -340,7 +357,8 @@ fn devnet(home: &Path, cmd: DevnetCmd) -> Result<(), CliError> {
 fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
     match cmd {
         AccountCmd::List => {
-            let (_store, _view, state) = open(home)?;
+            let chain = open(home)?;
+            let state = chain.state();
             println!("height: {}", state.height());
             println!("supply_atomic: {}", state.issued_supply().atomic());
             for account in state.accounts() {
@@ -354,9 +372,9 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             Ok(())
         }
         AccountCmd::Show { address } => {
-            let (_store, _view, state) = open(home)?;
+            let chain = open(home)?;
             let id = parse_address(&address)?;
-            print_account(&state, id)
+            print_account(chain.state(), id)
         }
         AccountCmd::Create {
             funding,
@@ -368,8 +386,10 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             funding_mldsa,
             funding_slh,
             passphrase_file,
+            no_mine,
         } => {
-            let (store, _view, state) = open(home)?;
+            let mut chain = open(home)?;
+            let state = chain.state().clone();
             let pass = read_passphrase(&passphrase_file)?;
             let funding_id = parse_address(&funding)?;
             let names = [
@@ -398,7 +418,7 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             )
             .map_err(reject)?;
             let bytes = sign_and_seal(&prepared, &vaults, None)?;
-            submit(&store, &state, &bytes, funding_id)
+            finish(&mut chain, home, &bytes, funding_id, !no_mine)
         }
         AccountCmd::RotateSpend {
             subject,
@@ -407,8 +427,10 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             new_mldsa,
             new_slh,
             passphrase_file,
+            no_mine,
         } => {
-            let (store, _view, state) = open(home)?;
+            let mut chain = open(home)?;
+            let state = chain.state().clone();
             let pass = read_passphrase(&passphrase_file)?;
             let subject_id = parse_address(&subject)?;
             let vaults = load_named(
@@ -427,7 +449,7 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             )
             .map_err(reject)?;
             let bytes = sign_and_seal(&prepared, &vaults, None)?;
-            submit(&store, &state, &bytes, subject_id)
+            finish(&mut chain, home, &bytes, subject_id, !no_mine)
         }
         AccountCmd::InitiateRecovery {
             subject,
@@ -436,8 +458,10 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             new_spend_mldsa,
             new_spend_slh,
             passphrase_file,
+            no_mine,
         } => {
-            let (store, _view, state) = open(home)?;
+            let mut chain = open(home)?;
+            let state = chain.state().clone();
             let pass = read_passphrase(&passphrase_file)?;
             let subject_id = parse_address(&subject)?;
             let vaults = load_named(
@@ -456,7 +480,7 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             )
             .map_err(reject)?;
             let bytes = sign_and_seal(&prepared, &vaults, None)?;
-            submit(&store, &state, &bytes, subject_id)
+            finish(&mut chain, home, &bytes, subject_id, !no_mine)
         }
         AccountCmd::FinalizeRecovery {
             subject,
@@ -465,8 +489,10 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             new_spend_mldsa,
             new_spend_slh,
             passphrase_file,
+            no_mine,
         } => {
-            let (store, _view, state) = open(home)?;
+            let mut chain = open(home)?;
+            let state = chain.state().clone();
             let pass = read_passphrase(&passphrase_file)?;
             let subject_id = parse_address(&subject)?;
             let vaults = load_named(
@@ -483,15 +509,17 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             )
             .map_err(reject)?;
             let bytes = sign_and_seal(&prepared, &vaults, None)?;
-            submit(&store, &state, &bytes, subject_id)
+            finish(&mut chain, home, &bytes, subject_id, !no_mine)
         }
         AccountCmd::CancelRecovery {
             subject,
             recovery_mldsa,
             recovery_slh,
             passphrase_file,
+            no_mine,
         } => {
-            let (store, _view, state) = open(home)?;
+            let mut chain = open(home)?;
+            let state = chain.state().clone();
             let pass = read_passphrase(&passphrase_file)?;
             let subject_id = parse_address(&subject)?;
             let vaults = load_named(home, &[recovery_mldsa, recovery_slh], pass.as_slice())?;
@@ -504,13 +532,14 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             )
             .map_err(reject)?;
             let bytes = sign_and_seal(&prepared, &vaults, None)?;
-            submit(&store, &state, &bytes, subject_id)
+            finish(&mut chain, home, &bytes, subject_id, !no_mine)
         }
     }
 }
 
 fn transfer(home: &Path, args: TransferArgs) -> Result<(), CliError> {
-    let (store, _view, state) = open(home)?;
+    let mut chain = open(home)?;
+    let state = chain.state().clone();
     let pass = read_passphrase(&args.passphrase_file)?;
     let from = parse_address(&args.from)?;
     let to = parse_address(&args.to)?;
@@ -539,16 +568,16 @@ fn transfer(home: &Path, args: TransferArgs) -> Result<(), CliError> {
         println!("submitted: false");
         return Ok(());
     }
-    submit(&store, &state, &bytes, from)
+    finish(&mut chain, home, &bytes, from, !args.no_mine)
 }
 
 fn tx(home: &Path, cmd: TxCmd) -> Result<(), CliError> {
     match cmd {
         TxCmd::Submit { file } => {
-            let (store, _view, state) = open(home)?;
+            let mut chain = open(home)?;
             let bytes = fs::read(&file).map_err(io)?;
             let decoded = aegis_ledger::decode_transaction(&bytes).map_err(reject)?;
-            submit(&store, &state, &bytes, decoded.intent.subject)
+            finish(&mut chain, home, &bytes, decoded.intent.subject, false)
         }
     }
 }
@@ -556,48 +585,150 @@ fn tx(home: &Path, cmd: TxCmd) -> Result<(), CliError> {
 fn chain(home: &Path, cmd: ChainCmd) -> Result<(), CliError> {
     match cmd {
         ChainCmd::Status => {
-            let (_store, view, state) = open(home)?;
+            let chain = open(home)?;
+            let state = chain.state();
             println!("result: accepted");
             println!("height: {}", state.height());
+            println!("tip: {}", chain.tip_id());
+            println!("work: {}", hex_encode(&chain.work_bytes()));
+            println!("target: {}", hex_encode(&chain.displayed_target()));
             println!("supply_atomic: {}", state.issued_supply().atomic());
             println!("timelock_blocks: {}", state.timelock());
             println!("network_id: {}", state.network_id());
             println!("protocol_version: {}", state.protocol_version());
-            println!("fee_base: {}", view.fees.base);
+            println!("fee_base: {}", chain.view().fees.base);
             println!("accounts: {}", state.accounts().count());
-            println!("note: local ledger, no peer consensus");
+            println!("note: local ledger, no peer consensus and no finality");
             Ok(())
         }
-        ChainCmd::AdvanceHeight { by } => {
-            let (store, _view, mut state) = open(home)?;
-            state.harness_advance_height(by).map_err(show)?;
-            store.commit(&state).map_err(show)?;
+        ChainCmd::Mine { blocks } => {
+            if blocks == 0 {
+                return Err(fail("block count is zero"));
+            }
+            let mut chain = open(home)?;
+            for _ in 0..blocks {
+                let selected = select_transactions(&chain, home, None)?;
+                let outcome = chain
+                    .mine(selected.included, chain.state().fee_sink())
+                    .map_err(show)?;
+                write_pool(home, &selected.kept)?;
+                warn_reorg(outcome.reorg_depth);
+            }
+            print_tip(&chain);
             println!("result: accepted");
-            println!("height: {}", state.height());
-            println!("note: local height harness advanced by {by}; this is not proof of work");
+            devnet_pow_note();
             Ok(())
         }
     }
 }
 
-fn submit(
-    store: &Store,
-    state: &LedgerState,
+fn finish(
+    chain: &mut Chain,
+    home: &Path,
     bytes: &[u8],
     focus: HashPair,
+    mine: bool,
 ) -> Result<(), CliError> {
-    match apply(state, bytes) {
-        Ok(outcome) => {
-            store.commit(&outcome.state).map_err(show)?;
-            println!("result: accepted");
-            println!("intent_id: {}", outcome.intent_id);
-            println!("witness_id: {}", outcome.witness_id);
-            println!("fee_atomic: {}", outcome.fee_charged);
-            print_account(&outcome.state, focus)?;
-            Ok(())
+    if !mine {
+        let mut preview = chain.state().clone();
+        preview.advance_for_block().map_err(show)?;
+        let outcome = apply(&preview, bytes).map_err(reject)?;
+        let mut pooled = read_pool(home)?;
+        if !pooled.iter().any(|tx| tx == bytes) {
+            pooled.push(bytes.to_vec());
         }
-        Err(err) => Err(CliError::Reject(err.to_string())),
+        write_pool(home, &pooled)?;
+        println!("result: accepted");
+        println!("intent_id: {}", outcome.intent_id);
+        println!("witness_id: {}", outcome.witness_id);
+        println!("mined: false");
+        Ok(())
+    } else {
+        let selected = select_transactions(chain, home, Some(bytes))?;
+        let outcome = chain
+            .mine(selected.included, chain.state().fee_sink())
+            .map_err(chain_err)?;
+        write_pool(home, &selected.kept)?;
+        warn_reorg(outcome.reorg_depth);
+        println!("result: accepted");
+        println!("block: {}", outcome.id);
+        print_tip(chain);
+        print_account(chain.state(), focus)?;
+        devnet_pow_note();
+        Ok(())
     }
+}
+
+struct SelectedTxs {
+    included: Vec<Vec<u8>>,
+    kept: Vec<Vec<u8>>,
+}
+
+fn select_transactions(
+    chain: &Chain,
+    home: &Path,
+    extra: Option<&[u8]>,
+) -> Result<SelectedTxs, CliError> {
+    let mut next = chain.state().clone();
+    next.advance_for_block().map_err(show)?;
+    let mut included = Vec::new();
+    let mut kept = Vec::new();
+    for tx in read_pool(home)? {
+        match apply(&next, &tx) {
+            Ok(outcome) => {
+                next = outcome.state;
+                included.push(tx);
+            }
+            Err(_) => kept.push(tx),
+        }
+    }
+    if let Some(bytes) = extra {
+        apply(&next, bytes).map_err(reject)?;
+        included.push(bytes.to_vec());
+    }
+    Ok(SelectedTxs { included, kept })
+}
+
+fn read_pool(home: &Path) -> Result<Vec<Vec<u8>>, CliError> {
+    let path = home.join("pool.bin");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(path).map_err(io)?;
+    let mut dec = Decoder::new(&bytes);
+    let mut out = Vec::new();
+    while dec.remaining() > 0 {
+        out.push(dec.bytes(MAX_TX_BYTES).map_err(show)?.to_vec());
+    }
+    Ok(out)
+}
+
+fn write_pool(home: &Path, txs: &[Vec<u8>]) -> Result<(), CliError> {
+    let mut enc = Encoder::new();
+    for tx in txs {
+        enc.bytes(tx).map_err(show)?;
+    }
+    fs::write(home.join("pool.bin"), enc.finish()).map_err(io)
+}
+
+fn print_tip(chain: &Chain) {
+    println!("height: {}", chain.height());
+    println!("tip: {}", chain.tip_id());
+    println!("work: {}", hex_encode(&chain.work_bytes()));
+    println!("target: {}", hex_encode(&chain.displayed_target()));
+}
+
+fn warn_reorg(depth: u64) {
+    if depth > 100 {
+        println!("warning: reorg depth {depth} exceeds 100; fork choice is unchanged");
+    }
+}
+
+fn devnet_pow_note() {
+    println!("note: devnet proof-of-work target is the maximum; this is not hashpower security and not finality");
+    println!(
+        "note: a local operator can rewrite this disk; the easy target does not authenticate it"
+    );
 }
 
 fn sign_and_seal(
@@ -680,10 +811,8 @@ fn load_named(
     Ok(out)
 }
 
-fn open(home: &Path) -> Result<(Store, aegis_ledger::GenesisView, LedgerState), CliError> {
-    let (store, genesis, state) = Store::open(home).map_err(show)?;
-    let view = link(&genesis, &state).map_err(show)?;
-    Ok((store, view, state))
+fn open(home: &Path) -> Result<Chain, CliError> {
+    Chain::open(home).map_err(show)
 }
 
 fn print_account(state: &LedgerState, id: HashPair) -> Result<(), CliError> {
@@ -760,4 +889,12 @@ fn show(err: impl ToString) -> CliError {
 
 fn reject(err: impl ToString) -> CliError {
     CliError::Reject(err.to_string())
+}
+
+fn chain_err(err: aegis_chain::ChainError) -> CliError {
+    match err {
+        aegis_chain::ChainError::Ledger(inner) => CliError::Reject(inner.to_string()),
+        aegis_chain::ChainError::Consensus(message) => CliError::Reject(message.to_string()),
+        other => CliError::Fail(other.to_string()),
+    }
 }

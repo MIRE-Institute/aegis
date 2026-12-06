@@ -5,8 +5,9 @@
 //! by the node. Calling an effect directly builds a successor state; it does
 //! not prove that an owner authorized it.
 //!
-//! `harness_advance_height` is the M1 stand-in for block height. It is not
-//! proof of work and must not be described as consensus finality.
+//! `advance_for_block` moves height by one block. It is the step a block
+//! executes. It is not proof of work and it is not finality. Callers outside
+//! block execution should not use it to skip history.
 
 #![forbid(unsafe_code)]
 
@@ -61,6 +62,8 @@ pub enum StateError {
     Timelock,
     #[error("spend and recovery policies share a key")]
     SharedKey,
+    #[error("state is mid-block and cannot be committed")]
+    MidBlock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +194,13 @@ impl FeeSchedule {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImmatureCredit {
+    pub recipient: HashPair,
+    pub amount: u128,
+    pub unlock_height: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerState {
     network_id: NetworkId,
     protocol_version: u16,
@@ -201,6 +211,11 @@ pub struct LedgerState {
     fee_sink: HashPair,
     genesis_commitment: HashPair,
     accounts: BTreeMap<HashPair, Account>,
+    immature: Vec<ImmatureCredit>,
+    /// Fees taken during the current block. They are not spendable balances.
+    escrow: u128,
+    /// When set, fees leave the payer and enter `escrow` instead of the sink.
+    collect_fees: bool,
 }
 
 impl LedgerState {
@@ -238,6 +253,9 @@ impl LedgerState {
             fee_sink,
             genesis_commitment,
             accounts: map,
+            immature: Vec::new(),
+            escrow: 0,
+            collect_fees: false,
         };
         state.check_invariants()?;
         Ok(state)
@@ -274,16 +292,72 @@ impl LedgerState {
         self.accounts.values()
     }
 
-    /// Advance the local height clock. Not a block, not proof of work.
-    pub fn harness_advance_height(&mut self, blocks: u64) -> Result<(), StateError> {
-        if blocks == 0 {
-            return Err(StateError::Height);
+    pub fn immature_total(&self) -> Result<u128, StateError> {
+        sum_u128(self.immature.iter().map(|credit| credit.amount))
+    }
+
+    /// Mature credits whose unlock height has arrived, then move to the next height.
+    ///
+    /// This is one block step. A caller that loops it is replaying empty height,
+    /// not mining. Block execution is what gives the step a proof of work.
+    pub fn advance_for_block(&mut self) -> Result<(), StateError> {
+        if self.collect_fees || self.escrow != 0 {
+            return Err(StateError::MidBlock);
         }
-        self.height = self
-            .height
-            .checked_add(blocks)
-            .ok_or(StateError::Overflow)?;
+        let next = self.height.checked_add(1).ok_or(StateError::Overflow)?;
+        self.mature_through(next)?;
+        self.height = next;
+        self.check_invariants()
+    }
+
+    /// Subsequent fees in this block accrue to the coinbase escrow.
+    pub fn start_fee_escrow(&mut self) -> Result<(), StateError> {
+        if self.collect_fees || self.escrow != 0 {
+            return Err(StateError::MidBlock);
+        }
+        self.collect_fees = true;
         Ok(())
+    }
+
+    /// Move escrow and the new subsidy into an immature credit. Returns the fee total.
+    ///
+    /// A zero credit still returns successfully and records no immature entry.
+    /// The recipient must already exist. Coinbase does not create accounts.
+    pub fn seal_coinbase(
+        &mut self,
+        recipient: HashPair,
+        subsidy: u128,
+        unlock_height: u64,
+    ) -> Result<u128, StateError> {
+        if !self.collect_fees {
+            return Err(StateError::MidBlock);
+        }
+        if !self.accounts.contains_key(&recipient) {
+            return Err(StateError::Missing);
+        }
+        let fees = self.escrow;
+        let credit = subsidy.checked_add(fees).ok_or(StateError::Overflow)?;
+        let issued = self
+            .issued_supply
+            .atomic()
+            .checked_add(subsidy)
+            .ok_or(StateError::Overflow)?;
+        if credit > 0 {
+            self.immature.push(ImmatureCredit {
+                recipient,
+                amount: credit,
+                unlock_height,
+            });
+        }
+        self.issued_supply = Amount::new(issued);
+        self.escrow = 0;
+        self.collect_fees = false;
+        self.check_invariants()?;
+        Ok(fees)
+    }
+
+    pub fn commitment(&self) -> Result<HashPair, StateError> {
+        Ok(aegis_crypto::commit(domain::STATE, &self.encode_body()?)?)
     }
 
     pub fn effect_transfer(
@@ -305,7 +379,13 @@ impl LedgerState {
             .atomic()
             .checked_add(fee)
             .ok_or(StateError::Overflow)?;
-        self.move_funds(from, debit, &[(to, amount.atomic()), (self.fee_sink, fee)])?;
+        self.reserve_escrow(fee)?;
+        let mut credits = vec![(to, amount.atomic())];
+        if let Some(credit) = self.sink_credit(fee) {
+            credits.push(credit);
+        }
+        self.move_funds(from, debit, &credits)?;
+        self.take_fee(fee)?;
         self.bump_nonce(from)?;
         self.check_invariants()
     }
@@ -333,13 +413,18 @@ impl LedgerState {
             .atomic()
             .checked_add(fee)
             .ok_or(StateError::Overflow)?;
+        self.reserve_escrow(fee)?;
         let new_id = new_account.id;
         self.accounts.insert(new_id, new_account);
-        if let Err(err) = self.move_funds(
-            funding,
-            debit,
-            &[(new_id, endowment.atomic()), (self.fee_sink, fee)],
-        ) {
+        let mut credits = vec![(new_id, endowment.atomic())];
+        if let Some(credit) = self.sink_credit(fee) {
+            credits.push(credit);
+        }
+        if let Err(err) = self.move_funds(funding, debit, &credits) {
+            self.accounts.remove(&new_id);
+            return Err(err);
+        }
+        if let Err(err) = self.take_fee(fee) {
             self.accounts.remove(&new_id);
             return Err(err);
         }
@@ -501,6 +586,9 @@ impl LedgerState {
     }
 
     fn encode_body(&self) -> Result<Vec<u8>, StateError> {
+        if self.collect_fees || self.escrow != 0 {
+            return Err(StateError::MidBlock);
+        }
         let mut enc = Encoder::new();
         enc.u16(self.protocol_version);
         enc.fixed(self.network_id.as_bytes());
@@ -513,9 +601,20 @@ impl LedgerState {
         enc.fixed(registry_commitment()?.as_bytes());
         let count = u32::try_from(self.accounts.len()).map_err(|_| StateError::Overflow)?;
         enc.u32(count);
+        let mut payloads = Vec::with_capacity(self.accounts.len());
         for account in self.accounts.values() {
             encode_account(&mut enc, account)?;
+            payloads.push(account_bytes(account)?);
         }
+        let immature_count =
+            u32::try_from(self.immature.len()).map_err(|_| StateError::Overflow)?;
+        enc.u32(immature_count);
+        for credit in &self.immature {
+            enc.fixed(credit.recipient.as_bytes());
+            enc.u128(credit.amount);
+            enc.u64(credit.unlock_height);
+        }
+        enc.fixed(account_root(&payloads)?.as_bytes());
         Ok(enc.finish())
     }
 
@@ -551,9 +650,26 @@ impl LedgerState {
                 return Err(StateError::Corrupt);
             }
         }
+        let immature_count = dec.u32()? as usize;
+        let mut immature = Vec::with_capacity(immature_count);
+        for _ in 0..immature_count {
+            immature.push(ImmatureCredit {
+                recipient: HashPair::from_bytes(dec.fixed()?),
+                amount: dec.u128()?,
+                unlock_height: dec.u64()?,
+            });
+        }
+        let stored_root = HashPair::from_bytes(dec.fixed()?);
         dec.finish()?;
         if !accounts.contains_key(&fee_sink) {
             return Err(StateError::FeeSink);
+        }
+        let payloads = accounts
+            .values()
+            .map(account_bytes)
+            .collect::<Result<Vec<_>, _>>()?;
+        if account_root(&payloads)? != stored_root {
+            return Err(StateError::Corrupt);
         }
         let state = Self {
             network_id,
@@ -565,10 +681,11 @@ impl LedgerState {
             fee_sink,
             genesis_commitment,
             accounts,
+            immature,
+            escrow: 0,
+            collect_fees: false,
         };
-        if sum_balances(&state.accounts)? != issued_supply {
-            return Err(StateError::Supply);
-        }
+        state.check_invariants()?;
         Ok(state)
     }
 
@@ -600,7 +717,62 @@ impl LedgerState {
     }
 
     fn charge(&mut self, payer: HashPair, fee: u128) -> Result<(), StateError> {
-        self.move_funds(payer, fee, &[(self.fee_sink, fee)])
+        if fee == 0 {
+            return Ok(());
+        }
+        self.reserve_escrow(fee)?;
+        if self.collect_fees {
+            self.move_funds(payer, fee, &[])?;
+            self.take_fee(fee)
+        } else {
+            self.move_funds(payer, fee, &[(self.fee_sink, fee)])
+        }
+    }
+
+    fn sink_credit(&self, fee: u128) -> Option<(HashPair, u128)> {
+        if self.collect_fees || fee == 0 {
+            None
+        } else {
+            Some((self.fee_sink, fee))
+        }
+    }
+
+    fn reserve_escrow(&self, fee: u128) -> Result<(), StateError> {
+        if self.collect_fees && fee > 0 {
+            self.escrow.checked_add(fee).ok_or(StateError::Overflow)?;
+        }
+        Ok(())
+    }
+
+    fn take_fee(&mut self, fee: u128) -> Result<(), StateError> {
+        if self.collect_fees && fee > 0 {
+            self.escrow = self.escrow.checked_add(fee).ok_or(StateError::Overflow)?;
+        }
+        Ok(())
+    }
+
+    fn mature_through(&mut self, height: u64) -> Result<(), StateError> {
+        let pending = std::mem::take(&mut self.immature);
+        let mut still = Vec::new();
+        for credit in pending {
+            if credit.unlock_height <= height {
+                let account = self
+                    .accounts
+                    .get_mut(&credit.recipient)
+                    .ok_or(StateError::Missing)?;
+                account.balance = Amount::new(
+                    account
+                        .balance
+                        .atomic()
+                        .checked_add(credit.amount)
+                        .ok_or(StateError::Overflow)?,
+                );
+            } else {
+                still.push(credit);
+            }
+        }
+        self.immature = still;
+        Ok(())
     }
 
     fn move_funds(
@@ -661,7 +833,13 @@ impl LedgerState {
     }
 
     fn check_invariants(&self) -> Result<(), StateError> {
-        if sum_balances(&self.accounts)? != self.issued_supply {
+        let liquid = sum_balances(&self.accounts)?.atomic();
+        let immature = self.immature_total()?;
+        let total = liquid
+            .checked_add(immature)
+            .and_then(|value| value.checked_add(self.escrow))
+            .ok_or(StateError::Overflow)?;
+        if total != self.issued_supply.atomic() {
             return Err(StateError::Supply);
         }
         if !self.accounts.contains_key(&self.fee_sink) {
@@ -707,13 +885,27 @@ pub fn derive_account_id(
 }
 
 fn sum_balances(accounts: &BTreeMap<HashPair, Account>) -> Result<Amount, StateError> {
+    Ok(Amount::new(sum_u128(
+        accounts.values().map(|account| account.balance.atomic()),
+    )?))
+}
+
+fn sum_u128(values: impl Iterator<Item = u128>) -> Result<u128, StateError> {
     let mut total = 0u128;
-    for account in accounts.values() {
-        total = total
-            .checked_add(account.balance.atomic())
-            .ok_or(StateError::Overflow)?;
+    for value in values {
+        total = total.checked_add(value).ok_or(StateError::Overflow)?;
     }
-    Ok(Amount::new(total))
+    Ok(total)
+}
+
+fn account_bytes(account: &Account) -> Result<Vec<u8>, StateError> {
+    let mut enc = Encoder::new();
+    encode_account(&mut enc, account)?;
+    Ok(enc.finish())
+}
+
+fn account_root(payloads: &[Vec<u8>]) -> Result<HashPair, StateError> {
+    Ok(aegis_tree::root(payloads)?)
 }
 
 fn encode_account(enc: &mut Encoder, account: &Account) -> Result<(), StateError> {
@@ -850,7 +1042,9 @@ mod tests {
         assert!(matches!(err, StateError::SelfTransfer | StateError::Status));
         let early = state.effect_finalize_recovery(id, replacement.clone(), 0);
         assert_eq!(early.unwrap_err(), StateError::Timelock);
-        state.harness_advance_height(DEVNET_TIMELOCK).unwrap();
+        for _ in 0..DEVNET_TIMELOCK {
+            state.advance_for_block().unwrap();
+        }
         state.effect_finalize_recovery(id, replacement, 0).unwrap();
         assert_eq!(state.account(id).unwrap().status(), Status::Active);
         let bytes = state.encode().unwrap();
@@ -888,5 +1082,54 @@ mod tests {
         assert_eq!(state.issued_supply().atomic(), 1_000);
         let sum: u128 = state.accounts().map(|a| a.balance().atomic()).sum();
         assert_eq!(sum, 1_000);
+    }
+
+    #[test]
+    fn coinbase_stays_immature_until_its_unlock_block() {
+        let (mut state, id) = fixture(1_000);
+        state.advance_for_block().unwrap();
+        state.start_fee_escrow().unwrap();
+        let fees = state.seal_coinbase(id, 50, state.height() + 2).unwrap();
+        assert_eq!(fees, 0);
+        assert_eq!(state.issued_supply().atomic(), 1_050);
+        assert_eq!(state.account(id).unwrap().balance().atomic(), 1_000);
+        assert_eq!(state.immature_total().unwrap(), 50);
+        state.advance_for_block().unwrap();
+        assert_eq!(state.account(id).unwrap().balance().atomic(), 1_000);
+        state.advance_for_block().unwrap();
+        assert_eq!(state.account(id).unwrap().balance().atomic(), 1_050);
+        assert_eq!(state.immature_total().unwrap(), 0);
+        let loaded = LedgerState::decode(&state.encode().unwrap()).unwrap();
+        assert_eq!(loaded, state);
+    }
+
+    #[test]
+    fn block_fees_wait_in_escrow_instead_of_the_sink() {
+        let (mut state, treasury) = fixture(1_000);
+        let spend_b = policy(Role::Spend, 0x81);
+        let recovery_b = policy(Role::Recovery, 0x91);
+        let id_b =
+            derive_account_id(&DEVNET_NETWORK_ID, &[8u8; 32], &spend_b, &recovery_b).unwrap();
+        state
+            .effect_create(
+                treasury,
+                Account::genesis(id_b, Amount::ZERO, spend_b, recovery_b).unwrap(),
+                Amount::new(200),
+                0,
+            )
+            .unwrap();
+        state.advance_for_block().unwrap();
+        state.start_fee_escrow().unwrap();
+        state
+            .effect_transfer(id_b, treasury, Amount::new(50), 7)
+            .unwrap();
+        assert_eq!(state.account(id_b).unwrap().balance().atomic(), 143);
+        assert_eq!(state.account(treasury).unwrap().balance().atomic(), 850);
+        assert_eq!(state.escrow, 7);
+        let fees = state.seal_coinbase(treasury, 0, 90).unwrap();
+        assert_eq!(fees, 7);
+        assert_eq!(state.issued_supply().atomic(), 1_000);
+        assert_eq!(state.immature_total().unwrap(), 7);
+        assert!(state.encode().is_ok());
     }
 }
