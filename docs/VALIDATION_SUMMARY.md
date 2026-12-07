@@ -8,7 +8,8 @@ operator usernames, local deployment paths and credential values.
 ## Regression evidence
 
 On Windows x86-64 MSVC, rustc 1.100.1, LLVM 23.1.5, the release workspace suite
-for the code committed as `ce4a73a` passed **71 tests, with zero failures and zero
+for the code committed as `b72ef92` (originally `ce4a73a`, before historical
+sanitization) passed **71 tests, with zero failures and zero
 ignored tests**. The exact command was:
 
 ```sh
@@ -70,6 +71,7 @@ independence remains an assumption. Timer-paced maximum-target mining does not
 establish hashpower security or transaction finality. These tests are engineering
 evidence, not an independent security audit.
 
-Ignoring or untracking private reports does not erase their earlier commits.
-Historical sanitization must be completed separately before publication if those
-earlier copies must remain private.
+Private reports have been removed from the local branch history. Sanitized
+public editions and the original-to-rewritten commit mappings are in
+[`docs/research/`](research/README.md). This local cleanup does not remove old
+copies held by a remote server, another clone or a previously published artifact.

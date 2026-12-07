@@ -1,3 +1,16 @@
 target
 .git
 deploy/devnet/data
+deploy/testnet/data
+research
+private
+**/*.vault
+**/peer.seed
+**/peer.key.der
+**/rpc.token
+**/pass
+**/passphrase
+**/passphrase.txt
+**/passphrase-*.txt
+.env
+.env.*

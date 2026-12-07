@@ -19,6 +19,8 @@ This tree is a local devnet ledger: canonical encoding, the algorithm registry, 
 Development test evidence and its limitations are recorded in
 [`docs/VALIDATION_SUMMARY.md`](docs/VALIDATION_SUMMARY.md). Raw laboratory reports
 and generated node credentials are private local files excluded from tracking.
+Reviewed public reports and the publication workflow are in
+[`docs/research/`](docs/research/README.md).
 
 ```sh
 cargo fmt --all -- --check
