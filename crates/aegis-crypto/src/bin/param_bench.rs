@@ -20,6 +20,7 @@ fn main() {
     if let Ok(processor) = std::env::var("PROCESSOR_IDENTIFIER") {
         println!("processor={processor}");
     }
+    print_linux_cpu();
     println!("registry_active=ML-DSA-65,SLH-DSA-SHAKE-192s");
     println!("compared_without_activation=SLH-DSA-SHAKE-192f,SLH-DSA-SHA2-192s");
     if cfg!(debug_assertions) {
@@ -93,7 +94,7 @@ fn main() {
 }
 
 fn bench_mldsa() {
-    const N: usize = 11;
+    const N: usize = 31;
     let message = b"aegis-param-bench";
     let mut keygen = Vec::new();
     let mut sign = Vec::new();
@@ -135,7 +136,7 @@ fn bench_slh(
         usize,
     ),
 ) {
-    const N: usize = 3;
+    const N: usize = 11;
     let message = b"aegis-param-bench";
     let mut keygen = Vec::new();
     let mut sign = Vec::new();
@@ -159,12 +160,41 @@ fn report(algorithm: &str, op: &str, samples_ms: &[f64], size: usize) {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = sorted[sorted.len() / 2];
     let max = sorted[sorted.len() - 1];
+    let p95_at = ((sorted.len() - 1) as f64 * 0.95).round() as usize;
+    let p95 = sorted[p95_at];
     println!(
-        "algorithm={algorithm} op={op} n={} median_ms={median:.3} max_ms={max:.3} size_bytes={size}",
+        "algorithm={algorithm} op={op} n={} median_ms={median:.3} p95_ms={p95:.3} max_ms={max:.3} size_bytes={size}",
         sorted.len()
     );
 }
 
 fn ms(duration: std::time::Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
+}
+
+fn print_linux_cpu() {
+    let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return;
+    };
+    let mut seen_model = false;
+    let mut seen_part = false;
+    let mut seen_hardware = false;
+    for line in text.lines() {
+        let key = line
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !seen_model && key == "model name" {
+            println!("cpuinfo={line}");
+            seen_model = true;
+        } else if !seen_part && key == "cpu part" {
+            println!("cpuinfo={line}");
+            seen_part = true;
+        } else if !seen_hardware && key == "hardware" {
+            println!("cpuinfo={line}");
+            seen_hardware = true;
+        }
+    }
 }

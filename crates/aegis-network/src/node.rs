@@ -1,7 +1,8 @@
 //! One devnet process: accept, dial, sync, mine, and serve RPC.
 //!
-//! A node is fully synced when no connected peer advertises a better tip.
-//! Header batches are bounded. Block bodies are applied through `Chain::ingest`.
+//! `synchronized` means at least one peer is connected and none of them
+//! advertises a better tip. A process with no peers is `isolated`. Header
+//! batches are bounded. Block bodies are applied through `Chain::ingest`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -16,12 +17,14 @@ use aegis_crypto::fill_random;
 use aegis_primitives::{hex_encode, HashPair, PROTOCOL_VERSION};
 use aegis_state::LedgerState;
 use aegis_storage::GENESIS_FILE;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::{sleep, timeout};
 
-use crate::frame::{classify_read, read_frame, write_frame, SessionFault, MAX_FRAME};
+use crate::frame::{
+    classify_read, read_frame, write_frame, SessionFault, ViolationReason, MAX_FRAME,
+};
 use crate::identity::{
     self, ensure_identity, verify_binding, Identity, EXPORTER_LABEL, EXPORTER_LEN,
 };
@@ -82,12 +85,35 @@ pub struct MineRequest {
     pub nonce_start: u64,
 }
 
+/// What this process can honestly say about the rest of the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    /// No authenticated peer is connected.
+    Isolated,
+    /// A connected peer advertises a better tip.
+    CatchingUp,
+    /// At least one peer is connected, and none advertises a better tip.
+    Synchronized,
+}
+
+impl SyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::CatchingUp => "catching_up",
+            Self::Synchronized => "synchronized",
+        }
+    }
+}
+
 pub struct Status {
     pub height: u64,
     pub tip: String,
     pub work: String,
     pub peers: usize,
+    /// True only for [`SyncState::Synchronized`]. An isolated node is not synced.
     pub synced: bool,
+    pub sync_state: SyncState,
     pub mempool_txs: usize,
     pub mempool_bytes: usize,
     pub invalid_txs: u64,
@@ -103,6 +129,11 @@ pub struct Status {
     pub malformed_frames: u64,
     /// Authenticated peer sent a frame this process rejected.
     pub peer_violations: u64,
+    pub violation_frame_rate: u64,
+    pub violation_unexpected: u64,
+    pub violation_transition: u64,
+    pub violation_decode: u64,
+    pub violation_other: u64,
     /// `malformed_frames + peer_violations`. Timeouts and TLS errors are not included.
     pub protocol_violations: u64,
     /// `peer_disconnects + protocol_violations`. Kept so older status readers still parse.
@@ -167,7 +198,11 @@ struct Counters {
     timeouts: u64,
     tls_errors: u64,
     malformed_frames: u64,
-    peer_violations: u64,
+    violation_frame_rate: u64,
+    violation_unexpected: u64,
+    violation_transition: u64,
+    violation_decode: u64,
+    violation_other: u64,
 }
 
 pub struct Hub {
@@ -197,6 +232,12 @@ struct Fetch {
     rounds: u32,
     queued: VecDeque<HashPair>,
     waiting: Option<Instant>,
+    /// A `GetHeaders` is outstanding.
+    expect_headers: bool,
+    /// Block bodies requested and not yet received.
+    expect_blocks: u32,
+    /// A `Ping` is outstanding.
+    expect_pong: bool,
 }
 
 struct ChannelBinding {
@@ -425,17 +466,27 @@ impl Hub {
         let peers = self.peers.lock().await;
         let stats = self.stats.lock().unwrap_or_else(|err| err.into_inner());
         let paused = *self.pause_rx.borrow();
+        let connected = peers.connected.len();
         let ahead = peers
             .connected
             .values()
             .any(|peer| chain.prefers(peer.work, peer.tip));
-        let protocol_violations = stats.malformed_frames.saturating_add(stats.peer_violations);
+        let sync_state = if paused || connected == 0 {
+            SyncState::Isolated
+        } else if ahead {
+            SyncState::CatchingUp
+        } else {
+            SyncState::Synchronized
+        };
+        let peer_violations = violation_total(&stats);
+        let protocol_violations = stats.malformed_frames.saturating_add(peer_violations);
         Status {
             height: chain.height(),
             tip: chain.tip_id().to_string(),
             work: hex_encode(&chain.work_bytes()),
-            peers: peers.connected.len(),
-            synced: !paused && !ahead,
+            peers: connected,
+            synced: sync_state == SyncState::Synchronized,
+            sync_state,
             mempool_txs: pool.len(),
             mempool_bytes: pool.byte_len(),
             invalid_txs: stats.invalid_txs,
@@ -445,7 +496,12 @@ impl Hub {
             timeouts: stats.timeouts,
             tls_errors: stats.tls_errors,
             malformed_frames: stats.malformed_frames,
-            peer_violations: stats.peer_violations,
+            peer_violations,
+            violation_frame_rate: stats.violation_frame_rate,
+            violation_unexpected: stats.violation_unexpected,
+            violation_transition: stats.violation_transition,
+            violation_decode: stats.violation_decode,
+            violation_other: stats.violation_other,
             protocol_violations,
             bad_frames: stats.peer_disconnects.saturating_add(protocol_violations),
             paused,
@@ -520,13 +576,15 @@ impl Hub {
         if !restored.is_empty() {
             gossip(self, Message::TxInv(restored), None).await;
         }
-        announce(self).await;
+        announce(self, None).await;
         Ok(text)
     }
 
     /// Restrict live peers to `peers`. `None` clears the restriction.
     ///
-    /// This drops sockets. It does not skip block validation, and mining still runs.
+    /// Removing a peer drops its send channel. The session task is the only
+    /// remaining receiver, so it leaves the loop and aborts the socket read.
+    /// Mining still runs. Dialing resumes for peers the restriction allows.
     pub async fn set_partition(&self, peers: Option<Vec<HashPair>>) {
         let allow = peers.map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
         {
@@ -550,7 +608,7 @@ impl Hub {
         }
     }
 
-    pub async fn add_seed(&self, seed: Seed) -> Result<(), NetError> {
+    pub async fn add_seed(&self, seed: Seed, dial: bool) -> Result<(), NetError> {
         {
             let mut seeds = self.seeds.lock().await;
             if let Some(existing) = seeds.iter_mut().find(|have| have.peer_id == seed.peer_id) {
@@ -560,7 +618,9 @@ impl Hub {
             }
             write_seeds(&self.home, &seeds)?;
         }
-        self.dial_notify.notify_one();
+        if dial {
+            self.dial_notify.notify_one();
+        }
         Ok(())
     }
 }
@@ -837,7 +897,13 @@ where
     let frame = match read_frame(&mut stream).await {
         Ok(frame) => frame,
         Err(err) => {
-            note_fault(&hub, classify_read(&err));
+            // A clean close before this socket joins the peer table is the
+            // duplicate dial losing the tie, or a peer that left during hello.
+            // It is not a failure of a session this process was using.
+            let fault = classify_read(&err);
+            if !matches!(fault, SessionFault::Disconnect) {
+                note_fault(&hub, fault);
+            }
             return Err(NetError::Msg("peer frame"));
         }
     };
@@ -857,16 +923,32 @@ where
         }
     };
     if peer_id == hub.identity.peer_id() || hub.peers.lock().await.banned(peer_id) {
+        release_unkept(&mut stream).await;
+        return Ok(());
+    }
+    // The lower peer id dials. Both sides apply the same rule, so a mutual
+    // dial cannot leave each process holding a different socket.
+    let prefer_outbound = hub.identity.peer_id() < peer_id;
+    if outbound != prefer_outbound {
+        release_unkept(&mut stream).await;
         return Ok(());
     }
     let (out_tx, mut out_rx) = mpsc::channel(64);
     {
-        let allow = hub.allow.lock().await;
-        if !peer_allowed(&allow, peer_id) {
+        let allowed = peer_allowed(&*hub.allow.lock().await, peer_id);
+        if !allowed {
+            release_unkept(&mut stream).await;
+            return Ok(());
+        }
+        let already = hub.peers.lock().await.connected.contains_key(&peer_id);
+        if already {
+            release_unkept(&mut stream).await;
             return Ok(());
         }
         let mut peers = hub.peers.lock().await;
         if peers.connected.contains_key(&peer_id) {
+            drop(peers);
+            release_unkept(&mut stream).await;
             return Ok(());
         }
         peers.connected.insert(
@@ -874,7 +956,7 @@ where
             PeerLink {
                 remote,
                 outbound,
-                tx: out_tx.clone(),
+                tx: out_tx,
                 work: Work::from_bytes(their.work),
                 tip: their.tip,
                 height: their.height,
@@ -886,6 +968,9 @@ where
         rounds: 0,
         queued: VecDeque::new(),
         waiting: None,
+        expect_headers: false,
+        expect_blocks: 0,
+        expect_pong: false,
     };
     let mut local = consider_sync(&hub, &mut fetch, their.height, their.work, their.tip).await;
     let (read, mut write) = tokio::io::split(stream);
@@ -923,6 +1008,7 @@ where
         }
         let mut write_failed = None;
         for message in local.drain(..) {
+            note_request(&mut fetch, &message);
             if let Err(err) = write_message(&mut write, &message).await {
                 write_failed = Some(err);
                 break;
@@ -944,38 +1030,39 @@ where
                         break Err(NetError::Msg("peer frame"));
                     }
                 };
-                if frame_window.elapsed() >= Duration::from_secs(1) {
-                    frame_window = Instant::now();
-                    frame_count = 0;
-                }
-                frame_count = frame_count.saturating_add(1);
-                if frame_count > MAX_FRAMES_PER_SEC {
-                    note_fault(&hub, SessionFault::PeerViolation);
-                    break Err(NetError::Msg("peer rate"));
-                }
                 last_rx = Instant::now();
-                match decode(&frame) {
-                    Ok(message) => {
-                        let handled = on_message(&hub, peer_id, &mut fetch, message).await;
-                        if handled.ban {
-                            break Err(NetError::Msg("peer banned"));
-                        }
-                        local = handled.outgoing;
-                        if handled.announce {
-                            announce(&hub).await;
-                        }
-                    }
+                let message = match decode(&frame) {
+                    Ok(message) => message,
                     Err(_) => {
-                        note_fault(&hub, SessionFault::PeerViolation);
-                        if penalize(&hub, peer_id, 20).await {
-                            break Err(NetError::Msg("peer banned"));
-                        }
+                        note_fault(
+                            &hub,
+                            SessionFault::PeerViolation(ViolationReason::Decode),
+                        );
                         break Err(NetError::Msg("message"));
                     }
+                };
+                if let Some(reason) = charge_frame(&mut fetch, &message, &mut frame_window, &mut frame_count)
+                {
+                    note_fault(&hub, SessionFault::PeerViolation(reason));
+                    break Err(NetError::Msg("peer frame rejected"));
+                }
+                let handled = on_message(&hub, peer_id, &mut fetch, message).await;
+                if handled.ban {
+                    break Err(NetError::Msg("peer banned"));
+                }
+                local = handled.outgoing;
+                if handled.announce {
+                    // The peer that sent the block already has it. Echoing a
+                    // tip per block floods that peer and trips the frame cap.
+                    announce(&hub, Some(peer_id)).await;
                 }
             }
             outgoing = out_rx.recv() => {
+                // Partition and ban drop the sender stored on the peer link.
+                // This task holds no second sender, so the socket closes here
+                // without a process restart.
                 let Some(message) = outgoing else { break Ok(()) };
+                note_request(&mut fetch, &message);
                 if let Err(err) = write_message(&mut write, &message).await {
                     note_fault(&hub, write_fault(&err));
                     break Err(NetError::Msg("write"));
@@ -986,7 +1073,9 @@ where
                     note_fault(&hub, SessionFault::Disconnect);
                     break Err(NetError::Msg("peer silent"));
                 }
-                let _ = write_message(&mut write, &Message::Ping(ping_nonce())).await;
+                let ping_message = Message::Ping(ping_nonce());
+                note_request(&mut fetch, &ping_message);
+                let _ = write_message(&mut write, &ping_message).await;
             }
             result = pause.changed() => {
                 if result.is_err() || *pause.borrow() {
@@ -1042,7 +1131,13 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
         }
         Message::Headers(headers) => match accept_headers(hub, fetch, &headers).await {
             Ok(next) => handled.outgoing = next,
-            Err(()) => handled.ban = penalize(hub, peer_id, 20).await,
+            Err(()) => {
+                note_fault(
+                    hub,
+                    SessionFault::PeerViolation(ViolationReason::InvalidTransition),
+                );
+                handled.ban = penalize(hub, peer_id, 20).await;
+            }
         },
         Message::GetBlocks(ids) => {
             let chain = hub.chain.lock().await;
@@ -1053,7 +1148,11 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
             }
         }
         Message::Block(bytes) => {
-            fetch.waiting = None;
+            // The batch timer stays armed until every body we asked for has
+            // arrived. Clearing it on the first body hid a peer that stopped.
+            if fetch.expect_blocks == 0 {
+                fetch.waiting = None;
+            }
             let outcome = {
                 let mut chain = hub.chain.lock().await;
                 let mut pool = hub.pool.lock().await;
@@ -1211,7 +1310,19 @@ async fn accept_headers(
 }
 
 fn next_blocks(fetch: &mut Fetch) -> Option<Message> {
-    let ids: Vec<HashPair> = fetch.queued.iter().take(4).copied().collect();
+    // One batch at a time. A second request used to replace `expect_blocks`
+    // while the first bodies were still in flight, and those extra bodies
+    // were counted as unexpected and closed the session.
+    if fetch.expect_blocks > 0 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    while ids.len() < 4 {
+        let Some(id) = fetch.queued.pop_front() else {
+            break;
+        };
+        ids.push(id);
+    }
     if ids.is_empty() {
         return None;
     }
@@ -1227,6 +1338,12 @@ async fn consider_sync(
     tip: HashPair,
 ) -> Vec<Message> {
     if fetch.rounds >= MAX_HEADER_ROUNDS {
+        return Vec::new();
+    }
+    // A header round is already open, or bodies from the last one are still
+    // outstanding. A second request would land a batch this side is not
+    // expecting, and that batch closed the session.
+    if fetch.expect_headers || fetch.expect_blocks > 0 || !fetch.queued.is_empty() {
         return Vec::new();
     }
     let chain = hub.chain.lock().await;
@@ -1307,12 +1424,23 @@ async fn penalize(hub: &Hub, id: HashPair, amount: i32) -> bool {
     hub.peers.lock().await.penalize(id, amount)
 }
 
-async fn announce(hub: &Hub) {
+async fn announce(hub: &Hub, except: Option<HashPair>) {
     let (id, height, work) = {
         let chain = hub.chain.lock().await;
         (chain.tip_id(), chain.height(), chain.work_bytes())
     };
-    gossip(hub, Message::Tip { id, height, work }, None).await;
+    gossip(hub, Message::Tip { id, height, work }, except).await;
+}
+
+/// Close a socket this process will not keep.
+///
+/// `shutdown` writes the TLS close. The peer's hello read then ends as a
+/// clean close, which is not counted: the socket never joined the table.
+async fn release_unkept<S>(stream: &mut S)
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = stream.shutdown().await;
 }
 
 async fn gossip(hub: &Hub, message: Message, except: Option<HashPair>) {
@@ -1381,14 +1509,88 @@ impl Drop for HandshakeSlot<'_> {
     }
 }
 
+fn note_request(fetch: &mut Fetch, message: &Message) {
+    match message {
+        Message::GetHeaders { .. } => fetch.expect_headers = true,
+        Message::GetBlocks(ids) => {
+            fetch.expect_blocks = fetch.expect_blocks.saturating_add(ids.len() as u32);
+        }
+        Message::Ping(_) => fetch.expect_pong = true,
+        _ => {}
+    }
+}
+
+/// Solicited sync bodies are free. Header, block, and ping requests are the
+/// sync plane and are bounded by the batch sizes, not by the gossip cap.
+/// Tips, transactions, and peer lists consume the per-second budget.
+fn charge_frame(
+    fetch: &mut Fetch,
+    message: &Message,
+    window: &mut Instant,
+    count: &mut u32,
+) -> Option<ViolationReason> {
+    match message {
+        Message::Headers(_) => {
+            if fetch.expect_headers {
+                fetch.expect_headers = false;
+                None
+            } else {
+                Some(ViolationReason::Unexpected)
+            }
+        }
+        Message::Block(_) => {
+            if fetch.expect_blocks > 0 {
+                fetch.expect_blocks -= 1;
+                None
+            } else {
+                Some(ViolationReason::Unexpected)
+            }
+        }
+        Message::Pong(_) => {
+            if fetch.expect_pong {
+                fetch.expect_pong = false;
+                None
+            } else {
+                Some(ViolationReason::Unexpected)
+            }
+        }
+        Message::GetHeaders { .. } | Message::GetBlocks(_) | Message::Ping(_) => None,
+        Message::Tip { .. }
+        | Message::Tx(_)
+        | Message::TxInv(_)
+        | Message::GetTx(_)
+        | Message::Peers(_)
+        | Message::Hello(_) => {
+            if window.elapsed() >= Duration::from_secs(1) {
+                *window = Instant::now();
+                *count = 0;
+            }
+            *count = count.saturating_add(1);
+            if *count > MAX_FRAMES_PER_SEC {
+                Some(ViolationReason::FrameRate)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn violation_total(stats: &Counters) -> u64 {
+    stats
+        .violation_frame_rate
+        .saturating_add(stats.violation_unexpected)
+        .saturating_add(stats.violation_transition)
+        .saturating_add(stats.violation_decode)
+        .saturating_add(stats.violation_other)
+}
+
 fn note_fault(hub: &Hub, fault: SessionFault) {
-    // A failed directory-style swallow is the storage bug. Here a contended
-    // counter must still move: `into_inner` keeps the increment.
+    // A contended counter must still move: `into_inner` keeps the increment.
     //
-    // The 2026-12-07 Windows join counted tens of `protocol_violations` while
-    // height was still climbing and `rejected_hellos` on the peer stayed 0.
-    // TLS record errors and non-EOF read failures shared that counter with
-    // malformed frames. Those reads are `tls_errors` or `peer_disconnects` now.
+    // The 2026-12-07 genesis join counted about one `peer_violations` per 18
+    // blocks. Those frames were the sync plane. They are not a violation.
+    // TLS record errors and non-EOF reads stay in `tls_errors` or
+    // `peer_disconnects`.
     let mut stats = lock_stats(&hub.stats);
     match fault {
         SessionFault::Disconnect => {
@@ -1399,9 +1601,23 @@ fn note_fault(hub: &Hub, fault: SessionFault) {
         SessionFault::Malformed => {
             stats.malformed_frames = stats.malformed_frames.saturating_add(1);
         }
-        SessionFault::PeerViolation => {
-            stats.peer_violations = stats.peer_violations.saturating_add(1);
-        }
+        SessionFault::PeerViolation(reason) => match reason {
+            ViolationReason::FrameRate => {
+                stats.violation_frame_rate = stats.violation_frame_rate.saturating_add(1);
+            }
+            ViolationReason::Unexpected => {
+                stats.violation_unexpected = stats.violation_unexpected.saturating_add(1);
+            }
+            ViolationReason::InvalidTransition => {
+                stats.violation_transition = stats.violation_transition.saturating_add(1);
+            }
+            ViolationReason::Decode => {
+                stats.violation_decode = stats.violation_decode.saturating_add(1);
+            }
+            ViolationReason::Other => {
+                stats.violation_other = stats.violation_other.saturating_add(1);
+            }
+        },
     }
 }
 

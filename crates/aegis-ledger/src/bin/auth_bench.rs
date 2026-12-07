@@ -23,6 +23,7 @@ fn main() {
     if let Ok(processor) = std::env::var("PROCESSOR_IDENTIFIER") {
         println!("processor={processor}");
     }
+    print_linux_cpu();
     if cfg!(debug_assertions) {
         eprintln!("this is a debug build; do not record these numbers as release measurements");
     }
@@ -199,4 +200,31 @@ fn timed<T>(op: impl FnOnce() -> T) -> (T, f64) {
     let started = Instant::now();
     let value = op();
     (value, started.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn print_linux_cpu() {
+    let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return;
+    };
+    let mut seen_model = false;
+    let mut seen_part = false;
+    let mut seen_hardware = false;
+    for line in text.lines() {
+        let key = line
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !seen_model && key == "model name" {
+            println!("cpuinfo={line}");
+            seen_model = true;
+        } else if !seen_part && key == "cpu part" {
+            println!("cpuinfo={line}");
+            seen_part = true;
+        } else if !seen_hardware && key == "hardware" {
+            println!("cpuinfo={line}");
+            seen_hardware = true;
+        }
+    }
 }

@@ -23,6 +23,7 @@ struct StatusBody {
     work: String,
     peers: usize,
     synced: bool,
+    sync_state: String,
     mempool_txs: usize,
     mempool_bytes: usize,
     invalid_txs: u64,
@@ -33,6 +34,11 @@ struct StatusBody {
     tls_errors: u64,
     malformed_frames: u64,
     peer_violations: u64,
+    violation_frame_rate: u64,
+    violation_unexpected: u64,
+    violation_transition: u64,
+    violation_decode: u64,
+    violation_other: u64,
     protocol_violations: u64,
     bad_frames: u64,
     paused: bool,
@@ -87,14 +93,21 @@ async fn health(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
     }
     let view = hub.status().await;
     Ok(format!(
-        "{{\"ok\":true,\"height\":{},\"synced\":{}}}\n",
-        view.height, view.synced
+        "{{\"ok\":true,\"height\":{},\"synced\":{},\"sync_state\":\"{}\"}}\n",
+        view.height,
+        view.synced,
+        view.sync_state.as_str()
     ))
 }
 
 async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
     let view = hub.status().await;
     let synced = u8::from(view.synced);
+    let sync_code = match view.sync_state {
+        crate::node::SyncState::Isolated => 0,
+        crate::node::SyncState::CatchingUp => 1,
+        crate::node::SyncState::Synchronized => 2,
+    };
     let paused = u8::from(view.paused);
     Ok(format!(
         "# HELP aegis_chain_height Canonical chain height.\n\
@@ -103,9 +116,12 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
          # HELP aegis_peers Connected peers.\n\
          # TYPE aegis_peers gauge\n\
          aegis_peers {peers}\n\
-         # HELP aegis_synced 1 when no connected peer advertises a better tip.\n\
+         # HELP aegis_synced 1 when a peer is connected and none advertises a better tip.\n\
          # TYPE aegis_synced gauge\n\
          aegis_synced {synced}\n\
+         # HELP aegis_sync_state 0 isolated, 1 catching_up, 2 synchronized.\n\
+         # TYPE aegis_sync_state gauge\n\
+         aegis_sync_state {sync_code}\n\
          # HELP aegis_paused 1 when the process is not dialing.\n\
          # TYPE aegis_paused gauge\n\
          aegis_paused {paused}\n\
@@ -127,6 +143,21 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
          # HELP aegis_peer_violations Authenticated peer frames this process rejected.\n\
          # TYPE aegis_peer_violations counter\n\
          aegis_peer_violations {peer_violations}\n\
+         # HELP aegis_violation_frame_rate Gossip or transactions over the per-second cap.\n\
+         # TYPE aegis_violation_frame_rate counter\n\
+         aegis_violation_frame_rate {frame_rate}\n\
+         # HELP aegis_violation_unexpected Header, block, or pong with no matching request.\n\
+         # TYPE aegis_violation_unexpected counter\n\
+         aegis_violation_unexpected {unexpected}\n\
+         # HELP aegis_violation_transition Header batch that was not a legal extension.\n\
+         # TYPE aegis_violation_transition counter\n\
+         aegis_violation_transition {transition}\n\
+         # HELP aegis_violation_decode Frame bytes that were not a message.\n\
+         # TYPE aegis_violation_decode counter\n\
+         aegis_violation_decode {decode}\n\
+         # HELP aegis_violation_other Authenticated rejection that is none of the named reasons.\n\
+         # TYPE aegis_violation_other counter\n\
+         aegis_violation_other {other}\n\
          # HELP aegis_protocol_violations Sum of malformed frames and authenticated peer violations.\n\
          # TYPE aegis_protocol_violations counter\n\
          aegis_protocol_violations {violations}\n\
@@ -144,6 +175,12 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
         tls = view.tls_errors,
         malformed = view.malformed_frames,
         peer_violations = view.peer_violations,
+        frame_rate = view.violation_frame_rate,
+        unexpected = view.violation_unexpected,
+        transition = view.violation_transition,
+        decode = view.violation_decode,
+        other = view.violation_other,
+        sync_code = sync_code,
         violations = view.protocol_violations,
         blocks = view.invalid_blocks,
         hellos = view.rejected_hellos,
@@ -161,6 +198,7 @@ async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusC
         work: view.work,
         peers: view.peers,
         synced: view.synced,
+        sync_state: view.sync_state.as_str().to_string(),
         mempool_txs: view.mempool_txs,
         mempool_bytes: view.mempool_bytes,
         invalid_txs: view.invalid_txs,
@@ -171,6 +209,11 @@ async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusC
         tls_errors: view.tls_errors,
         malformed_frames: view.malformed_frames,
         peer_violations: view.peer_violations,
+        violation_frame_rate: view.violation_frame_rate,
+        violation_unexpected: view.violation_unexpected,
+        violation_transition: view.violation_transition,
+        violation_decode: view.violation_decode,
+        violation_other: view.violation_other,
         protocol_violations: view.protocol_violations,
         bad_frames: view.bad_frames,
         paused: view.paused,
@@ -321,7 +364,8 @@ async fn add_seed(
     authorize(&hub, &headers)?;
     let text = std::str::from_utf8(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let seed = parse_seed(text).map_err(|_| StatusCode::BAD_REQUEST)?;
-    hub.add_seed(seed)
+    let hold = text.lines().any(|line| line.trim() == "hold");
+    hub.add_seed(seed, !hold)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok("ok\n".to_string())

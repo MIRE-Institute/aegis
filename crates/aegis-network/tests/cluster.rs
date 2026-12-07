@@ -23,11 +23,15 @@ struct Status {
     height: u64,
     tip: String,
     peers: usize,
+    synced: bool,
+    sync_state: String,
     rejected_hellos: u64,
     bad_frames: u64,
     malformed_frames: u64,
     tls_errors: u64,
     timeouts: u64,
+    peer_violations: u64,
+    peer_disconnects: u64,
     paused: bool,
 }
 
@@ -254,6 +258,220 @@ async fn handshake_cap_closes_connections_past_the_limit() {
     node.shutdown.send(true).unwrap();
     let _ = timeout(Duration::from_secs(5), node.task).await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn partition_reconnects_without_restarting_either_node() {
+    let root = std::env::temp_dir().join(format!("aegis-part-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let origin_home = root.join("origin");
+    let (genesis, state) = structural_genesis([6u8; 32]);
+    aegis_chain::Chain::initialize(&origin_home, &genesis, &state).unwrap();
+    let other_home = root.join("other");
+    bootstrap(&origin_home, &other_home).unwrap();
+    let origin = start(&origin_home).await;
+    let other = start(&other_home).await;
+    let alone = status_of(&other).await;
+    assert_eq!(alone.peers, 0);
+    assert!(!alone.synced);
+    assert_eq!(alone.sync_state, "isolated");
+    pin_both(&origin, &other).await;
+    wait_status(&origin, |status| {
+        status.peers == 1 && status.sync_state == "synchronized"
+    })
+    .await;
+    wait_status(&other, |status| status.peers == 1).await;
+    let origin_link = status_of(&origin).await;
+    let other_link = status_of(&other).await;
+    assert_eq!(origin_link.tls_errors, 0);
+    assert_eq!(other_link.tls_errors, 0);
+    assert_eq!(origin_link.peer_disconnects, 0);
+    assert_eq!(other_link.peer_disconnects, 0);
+    assert_eq!(origin_link.peer_violations, 0);
+    assert_eq!(other_link.peer_violations, 0);
+
+    let dummy = "ab".repeat(96);
+    let restricted = http(
+        origin.bound.rpc,
+        "POST",
+        "/admin/partition",
+        Some(&origin.token),
+        &dummy,
+    )
+    .await;
+    assert!(restricted.contains("partition 1"), "{restricted}");
+    wait_status(&origin, |status| {
+        status.peers == 0 && status.sync_state == "isolated"
+    })
+    .await;
+    wait_status(&other, |status| {
+        status.peers == 0 && status.sync_state == "isolated"
+    })
+    .await;
+
+    for _ in 0..2 {
+        let mined = http(
+            origin.bound.rpc,
+            "POST",
+            "/admin/mine",
+            Some(&origin.token),
+            "",
+        )
+        .await;
+        assert!(mined.starts_with("mined "), "{mined}");
+    }
+    let side = http(
+        other.bound.rpc,
+        "POST",
+        "/admin/mine",
+        Some(&other.token),
+        "",
+    )
+    .await;
+    assert!(side.starts_with("mined "), "{side}");
+    let heavy = status_of(&origin).await;
+    assert_eq!(heavy.height, 2);
+    assert_eq!(status_of(&other).await.height, 1);
+
+    let cleared = http(
+        origin.bound.rpc,
+        "POST",
+        "/admin/partition",
+        Some(&origin.token),
+        "",
+    )
+    .await;
+    assert!(cleared.contains("partition cleared"), "{cleared}");
+    let tip = heavy.tip.clone();
+    wait_status(&origin, {
+        let tip = tip.clone();
+        move |status| status.peers == 1 && status.height == 2 && status.tip == tip && status.synced
+    })
+    .await;
+    wait_status(&other, move |status| {
+        status.peers == 1 && status.height == 2 && status.tip == tip && status.synced
+    })
+    .await;
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        status_of(&origin).await.peers,
+        1,
+        "duplicate session stayed up"
+    );
+    assert_eq!(
+        status_of(&other).await.peers,
+        1,
+        "duplicate session stayed up"
+    );
+
+    origin.shutdown.send(true).unwrap();
+    other.shutdown.send(true).unwrap();
+    let _ = timeout(Duration::from_secs(5), origin.task).await;
+    let _ = timeout(Duration::from_secs(5), other.task).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn two_thousand_blocks_sync_from_genesis_without_a_peer_violation() {
+    let root = std::env::temp_dir().join(format!("aegis-sync2k-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let origin_home = root.join("origin");
+    let (genesis, state) = structural_genesis([5u8; 32]);
+    aegis_chain::Chain::initialize(&origin_home, &genesis, &state).unwrap();
+    let follower_home = root.join("follower");
+    bootstrap(&origin_home, &follower_home).unwrap();
+    {
+        let mut chain = aegis_chain::Chain::open(&origin_home).unwrap();
+        let sink = chain.state().fee_sink();
+        for _ in 0..2_000 {
+            chain.mine(Vec::new(), sink).unwrap();
+        }
+        assert_eq!(chain.height(), 2_000);
+    }
+    let origin = start(&origin_home).await;
+    let follower = start(&follower_home).await;
+    let behind = status_of(&follower).await;
+    assert_eq!(behind.height, 0);
+    assert_eq!(behind.sync_state, "isolated");
+    assert_eq!(behind.peer_violations, 0);
+    pin_both(&origin, &follower).await;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut last;
+    loop {
+        last = http(follower.bound.rpc, "GET", "/status", None, "").await;
+        if let Ok(status) = serde_json::from_str::<Status>(&last) {
+            if status.height == 2_000 && status.synced && status.peer_violations == 0 {
+                assert_eq!(status.sync_state, "synchronized");
+                assert_eq!(status.timeouts, 0);
+                assert_eq!(status.malformed_frames, 0);
+                assert_eq!(status.tls_errors, 0);
+                let origin_status = status_of(&origin).await;
+                assert_eq!(origin_status.tip, status.tip);
+                assert_eq!(origin_status.peer_violations, 0);
+                assert_eq!(origin_status.peer_disconnects, 0);
+                assert_eq!(origin_status.tls_errors, 0);
+                assert_eq!(status.peer_disconnects, 0);
+                assert_eq!(origin_status.height, 2_000);
+                break;
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("genesis sync did not finish cleanly: {last}");
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    origin.shutdown.send(true).unwrap();
+    follower.shutdown.send(true).unwrap();
+    let _ = timeout(Duration::from_secs(5), origin.task).await;
+    let _ = timeout(Duration::from_secs(5), follower.task).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Install both pins, then dial. A dial that arrives before the server has
+/// the client certificate is a real TLS rejection.
+async fn pin_both(a: &Running, b: &Running) {
+    link_held(a, b).await;
+    link_held(b, a).await;
+    link(a, b).await;
+    link(b, a).await;
+}
+
+async fn link_held(from: &Running, to: &Running) {
+    let cert = std::fs::read(cert_path(&to.home)).unwrap();
+    let body = format!(
+        "127.0.0.1:{}\n{}\n{}\nhold\n",
+        to.bound.listen.port(),
+        to.bound.peer_id,
+        aegis_primitives::hex_encode(&cert)
+    );
+    let response = http(
+        from.bound.rpc,
+        "POST",
+        "/admin/seed",
+        Some(&from.token),
+        &body,
+    )
+    .await;
+    assert!(response.contains("ok"), "{response}");
+}
+
+async fn link(from: &Running, to: &Running) {
+    let cert = std::fs::read(cert_path(&to.home)).unwrap();
+    let body = format!(
+        "127.0.0.1:{}\n{}\n{}\n",
+        to.bound.listen.port(),
+        to.bound.peer_id,
+        aegis_primitives::hex_encode(&cert)
+    );
+    let response = http(
+        from.bound.rpc,
+        "POST",
+        "/admin/seed",
+        Some(&from.token),
+        &body,
+    )
+    .await;
+    assert!(response.contains("ok"), "{response}");
 }
 
 fn structural_genesis(salt: [u8; 32]) -> (Vec<u8>, LedgerState) {

@@ -463,6 +463,56 @@ fn placeholder_witnesses(required: &[RequiredSigner]) -> Result<Vec<Witness>, Le
     Ok(witnesses)
 }
 
+fn verify_witness(
+    algorithm: aegis_primitives::AlgorithmId,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    // The release build always calls `verify`. The skip exists only in this
+    // crate's unit-test build, and only after a length check. Disabled
+    // algorithms still fail. Integration tests link the library without
+    // `cfg(test)`, so they cannot take this branch.
+    #[cfg(test)]
+    if witness_fault::skips(algorithm) {
+        let info = aegis_crypto::algorithm_info(algorithm).ok_or(CryptoError::Algorithm)?;
+        if info.status != aegis_crypto::AlgoStatus::Active {
+            return Err(CryptoError::Algorithm);
+        }
+        if public_key.len() != info.pk_len || signature.len() != info.sig_len {
+            return Err(CryptoError::Length);
+        }
+        return Ok(());
+    }
+    verify(algorithm, public_key, message, signature)
+}
+
+#[cfg(test)]
+mod witness_fault {
+    use std::cell::Cell;
+
+    use aegis_primitives::AlgorithmId;
+
+    thread_local! {
+        static MODE: Cell<u8> = const { Cell::new(0) };
+    }
+
+    pub fn set(mode: u8) {
+        MODE.set(mode);
+    }
+
+    pub fn skips(algorithm: AlgorithmId) -> bool {
+        match MODE.get() {
+            1 => algorithm == AlgorithmId::ML_DSA_65,
+            2 => algorithm == AlgorithmId::SLH_DSA_SHAKE_192S,
+            3 => {
+                algorithm == AlgorithmId::ML_DSA_65 || algorithm == AlgorithmId::SLH_DSA_SHAKE_192S
+            }
+            _ => false,
+        }
+    }
+}
+
 fn verify_authorization(state: &LedgerState, tx: &SignedTx) -> Result<(), LedgerError> {
     let required = required_signers(state, &tx.intent)?;
     let mut expected: BTreeMap<(Role, HashPair), &RequiredSigner> = BTreeMap::new();
@@ -491,7 +541,7 @@ fn verify_authorization(state: &LedgerState, tx: &SignedTx) -> Result<(), Ledger
             .get(&(witness.role, witness.key_id))
             .ok_or(LedgerError::AuthSet)?;
         let message = signing_message(witness.role, &tx.intent_bytes);
-        if let Err(err) = verify(
+        if let Err(err) = verify_witness(
             witness.algorithm,
             &signer.public_key,
             &message,
@@ -556,6 +606,7 @@ pub fn seal_prepared(
 
 #[cfg(test)]
 mod tests {
+    use super::witness_fault;
     use super::*;
     use aegis_primitives::{AlgorithmId, DEVNET_NETWORK_ID, TESTNET_NETWORK_ID};
     use aegis_state::{FeeSchedule, DEVNET_TIMELOCK};
@@ -879,5 +930,349 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, LedgerError::Status);
         assert_eq!(state.account(id).unwrap().balance().atomic(), 1_000);
+    }
+
+    struct Picture {
+        balance: u128,
+        nonce: u64,
+        spend: HashPair,
+        recovery: HashPair,
+        commitment: HashPair,
+    }
+
+    fn picture(state: &LedgerState, id: HashPair) -> Picture {
+        let account = state.account(id).unwrap();
+        Picture {
+            balance: account.balance().atomic(),
+            nonce: account.nonce(),
+            spend: account.spend().id().unwrap(),
+            recovery: account.recovery().id().unwrap(),
+            commitment: state.commitment().unwrap(),
+        }
+    }
+
+    fn real_policy(
+        role: Role,
+        lattice: &aegis_crypto::MlDsaKey,
+        hash: &aegis_crypto::SlhKey,
+    ) -> Policy {
+        Policy::seal(
+            role,
+            vec![
+                (AlgorithmId::ML_DSA_65, lattice.public_key().to_vec()),
+                (AlgorithmId::SLH_DSA_SHAKE_192S, hash.public_key().to_vec()),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn full_length_zeros(algorithm: AlgorithmId) -> Vec<u8> {
+        let info = aegis_crypto::algorithm_info(algorithm).unwrap();
+        vec![0u8; info.sig_len]
+    }
+
+    /// Full-length zero signatures for every required key.
+    ///
+    /// The fault mode decides which verifiers are skipped. A single skipped
+    /// family still leaves the other family's real `verify` call, and that
+    /// call rejects these bytes. The public keys are real so the rejection is
+    /// a bad signature, not a key-length failure.
+    fn witnesses_for(
+        required: &[RequiredSigner],
+        _intent: &[u8],
+        _fault: u8,
+        _lattice_keys: &[&aegis_crypto::MlDsaKey],
+        _hash_keys: &[&aegis_crypto::SlhKey],
+    ) -> Vec<Witness> {
+        required
+            .iter()
+            .map(|signer| Witness {
+                role: signer.role,
+                key_id: signer.key_id,
+                algorithm: signer.algorithm,
+                signature: full_length_zeros(signer.algorithm),
+            })
+            .collect()
+    }
+
+    fn apply_under(
+        state: &LedgerState,
+        bytes: &[u8],
+        fault: u8,
+    ) -> Result<ApplyOutcome, LedgerError> {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                witness_fault::set(0);
+            }
+        }
+        let _reset = Reset;
+        witness_fault::set(fault);
+        apply(state, bytes)
+    }
+
+    #[test]
+    fn one_compromised_family_cannot_move_balance_policy_or_recovery() {
+        let downgrade = Policy::seal(
+            Role::Spend,
+            vec![(AlgorithmId::ML_DSA_65, vec![0x11; 1952])],
+        );
+        assert!(downgrade.is_err(), "a one-family policy is below the floor");
+        // Fault 1 skips ML-DSA-65, fault 2 skips SLH-DSA-SHAKE-192s, fault 3
+        // skips both. Every attempt uses a correct-length zero signature.
+        // Skipping one family cannot apply the transaction. Skipping both is
+        // the control that the same bytes do apply.
+
+        let spend_lattice = aegis_crypto::MlDsaKey::generate().unwrap();
+        let spend_hash = aegis_crypto::SlhKey::generate().unwrap();
+        let recovery_lattice = aegis_crypto::MlDsaKey::generate().unwrap();
+        let recovery_hash = aegis_crypto::SlhKey::generate().unwrap();
+        let next_lattice = aegis_crypto::MlDsaKey::generate().unwrap();
+        let next_hash = aegis_crypto::SlhKey::generate().unwrap();
+        let spend = real_policy(Role::Spend, &spend_lattice, &spend_hash);
+        let recovery = real_policy(Role::Recovery, &recovery_lattice, &recovery_hash);
+        let next_spend = real_policy(Role::Spend, &next_lattice, &next_hash);
+        let salt = [9u8; 32];
+        let id = derive_account_id(&DEVNET_NETWORK_ID, &salt, &spend, &recovery).unwrap();
+        let account = Account::genesis(id, Amount::new(1_000), spend.clone(), recovery).unwrap();
+        let mut state = LedgerState::from_accounts(
+            DEVNET_NETWORK_ID,
+            DEVNET_TIMELOCK,
+            FeeSchedule::ZERO,
+            id,
+            HashPair::from_bytes([4u8; 96]),
+            vec![account],
+        )
+        .unwrap();
+        let other_spend = policy(Role::Spend, 0x61);
+        let other_recovery = policy(Role::Recovery, 0x71);
+        let other = derive_account_id(
+            &DEVNET_NETWORK_ID,
+            &[2u8; 32],
+            &other_spend,
+            &other_recovery,
+        )
+        .unwrap();
+        state
+            .effect_create(
+                id,
+                Account::genesis(other, Amount::ZERO, other_spend, other_recovery).unwrap(),
+                Amount::new(10),
+                0,
+            )
+            .unwrap();
+        let lattice = [&spend_lattice, &recovery_lattice, &next_lattice];
+        let hash = [&spend_hash, &recovery_hash, &next_hash];
+
+        let before = picture(&state, id);
+        let transfer = prepare(
+            &state,
+            Draft::Transfer {
+                from: id,
+                to: other,
+                amount: Amount::new(1),
+                expiry_height: 20,
+            },
+        )
+        .unwrap();
+        for fault in [1u8, 2] {
+            let bytes = seal(
+                &transfer.intent,
+                witnesses_for(
+                    &transfer.required,
+                    &transfer.intent_bytes,
+                    fault,
+                    &lattice,
+                    &hash,
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                apply_under(&state, &bytes, fault).unwrap_err(),
+                LedgerError::Signature
+            );
+            let after = picture(&state, id);
+            assert_eq!(after.balance, before.balance);
+            assert_eq!(after.nonce, before.nonce);
+            assert_eq!(after.spend, before.spend);
+            assert_eq!(after.recovery, before.recovery);
+            assert_eq!(after.commitment, before.commitment);
+        }
+        let bytes = seal(
+            &transfer.intent,
+            witnesses_for(
+                &transfer.required,
+                &transfer.intent_bytes,
+                3,
+                &lattice,
+                &hash,
+            ),
+        )
+        .unwrap();
+        let moved = apply_under(&state, &bytes, 3).unwrap();
+        assert_eq!(
+            moved.state.account(id).unwrap().balance().atomic(),
+            before.balance - 1
+        );
+        assert_eq!(moved.state.account(id).unwrap().nonce(), before.nonce + 1);
+        assert_ne!(moved.state.commitment().unwrap(), before.commitment);
+        let state = moved.state;
+
+        let before = picture(&state, id);
+        let rotate = prepare(
+            &state,
+            Draft::RotateSpend {
+                subject: id,
+                new_policy: next_spend.clone(),
+                expiry_height: 30,
+            },
+        )
+        .unwrap();
+        for fault in [1u8, 2] {
+            let bytes = seal(
+                &rotate.intent,
+                witnesses_for(
+                    &rotate.required,
+                    &rotate.intent_bytes,
+                    fault,
+                    &lattice,
+                    &hash,
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                apply_under(&state, &bytes, fault).unwrap_err(),
+                LedgerError::Signature
+            );
+            let after = picture(&state, id);
+            assert_eq!(after.spend, before.spend);
+            assert_eq!(after.nonce, before.nonce);
+            assert_eq!(after.balance, before.balance);
+            assert_eq!(after.commitment, before.commitment);
+        }
+        let bytes = seal(
+            &rotate.intent,
+            witnesses_for(&rotate.required, &rotate.intent_bytes, 3, &lattice, &hash),
+        )
+        .unwrap();
+        let rotated = apply_under(&state, &bytes, 3).unwrap();
+        assert_eq!(
+            rotated.state.account(id).unwrap().spend().id().unwrap(),
+            next_spend.id().unwrap()
+        );
+        assert_ne!(rotated.state.commitment().unwrap(), before.commitment);
+        let state = rotated.state;
+
+        let before = picture(&state, id);
+        let initiate = prepare(
+            &state,
+            Draft::InitiateRecovery {
+                subject: id,
+                new_spend: spend.clone(),
+                expiry_height: 40,
+            },
+        )
+        .unwrap();
+        for fault in [1u8, 2] {
+            let bytes = seal(
+                &initiate.intent,
+                witnesses_for(
+                    &initiate.required,
+                    &initiate.intent_bytes,
+                    fault,
+                    &lattice,
+                    &hash,
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                apply_under(&state, &bytes, fault).unwrap_err(),
+                LedgerError::Signature
+            );
+            let after = picture(&state, id);
+            assert_eq!(after.spend, before.spend);
+            assert_eq!(after.recovery, before.recovery);
+            assert_eq!(after.nonce, before.nonce);
+            assert_eq!(after.balance, before.balance);
+            assert_eq!(after.commitment, before.commitment);
+            assert_eq!(state.account(id).unwrap().status(), Status::Active);
+            assert!(state.account(id).unwrap().pending().is_none());
+        }
+        let bytes = seal(
+            &initiate.intent,
+            witnesses_for(
+                &initiate.required,
+                &initiate.intent_bytes,
+                3,
+                &lattice,
+                &hash,
+            ),
+        )
+        .unwrap();
+        let frozen = apply_under(&state, &bytes, 3).unwrap();
+        assert_eq!(frozen.state.account(id).unwrap().status(), Status::Frozen);
+        assert!(frozen.state.account(id).unwrap().pending().is_some());
+        assert_ne!(frozen.state.commitment().unwrap(), before.commitment);
+        let mut state = frozen.state;
+        for _ in 0..DEVNET_TIMELOCK {
+            state.advance_for_block().unwrap();
+        }
+        let before = picture(&state, id);
+        assert_eq!(state.account(id).unwrap().status(), Status::Frozen);
+        let expiry = state.height().saturating_add(10);
+        let finalize = prepare(
+            &state,
+            Draft::FinalizeRecovery {
+                subject: id,
+                expiry_height: expiry,
+            },
+        )
+        .unwrap();
+        for fault in [1u8, 2] {
+            let bytes = seal(
+                &finalize.intent,
+                witnesses_for(
+                    &finalize.required,
+                    &finalize.intent_bytes,
+                    fault,
+                    &lattice,
+                    &hash,
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                apply_under(&state, &bytes, fault).unwrap_err(),
+                LedgerError::Signature
+            );
+            let after = picture(&state, id);
+            assert_eq!(after.spend, before.spend);
+            assert_eq!(after.recovery, before.recovery);
+            assert_eq!(after.nonce, before.nonce);
+            assert_eq!(after.balance, before.balance);
+            assert_eq!(after.commitment, before.commitment);
+            assert!(state.account(id).unwrap().pending().is_some());
+        }
+        let bytes = seal(
+            &finalize.intent,
+            witnesses_for(
+                &finalize.required,
+                &finalize.intent_bytes,
+                3,
+                &lattice,
+                &hash,
+            ),
+        )
+        .unwrap();
+        let recovered = apply_under(&state, &bytes, 3).unwrap();
+        assert_eq!(
+            recovered.state.account(id).unwrap().status(),
+            Status::Active
+        );
+        assert!(recovered.state.account(id).unwrap().pending().is_none());
+        assert_eq!(
+            recovered.state.account(id).unwrap().spend().id().unwrap(),
+            spend.id().unwrap()
+        );
+        assert_ne!(recovered.state.commitment().unwrap(), before.commitment);
     }
 }

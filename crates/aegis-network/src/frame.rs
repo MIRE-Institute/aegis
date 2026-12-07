@@ -38,7 +38,29 @@ pub enum SessionFault {
     /// The length prefix or the bytes after it are not a legal frame.
     Malformed,
     /// An authenticated peer sent a frame this process will not accept.
-    PeerViolation,
+    PeerViolation(ViolationReason),
+}
+
+/// Why an authenticated frame was rejected.
+///
+/// Sync responses this process asked for are not one of these. A frame-rate
+/// hit is gossip or transactions, not a block body served for an open request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViolationReason {
+    /// Unsolicited gossip or transactions exceeded the per-second cap.
+    FrameRate,
+    /// A header, block, or pong arrived with no matching request.
+    Unexpected,
+    /// A header batch was not a legal extension of the chain.
+    InvalidTransition,
+    /// The frame decoded as bytes but not as a message.
+    Decode,
+    /// A rejected frame that is none of the cases above.
+    ///
+    /// Present so a new rejection can be counted without reusing another reason.
+    /// No current path constructs it.
+    #[allow(dead_code)]
+    Other,
 }
 
 pub fn classify_read(err: &io::Error) -> SessionFault {
