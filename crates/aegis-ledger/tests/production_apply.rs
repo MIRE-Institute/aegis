@@ -5,7 +5,7 @@
 
 use aegis_crypto::fault_injection_compiled_in;
 use aegis_ledger::Witness;
-use aegis_ledger::{apply, prepare, seal, Draft, LedgerError};
+use aegis_ledger::{apply, prepare, seal, signing_message, Draft, LedgerError};
 use aegis_policy::Policy;
 use aegis_primitives::{AlgorithmId, Amount, HashPair, Role, DEVNET_NETWORK_ID};
 use aegis_state::{derive_account_id, Account, FeeSchedule, LedgerState, DEVNET_TIMELOCK};
@@ -86,23 +86,51 @@ fn production_apply_rejects_full_length_garbage_for_both_families() {
         },
     )
     .unwrap();
-    let witnesses: Vec<_> = prepared
+    let valid_witnesses: Vec<_> = prepared
         .required
         .iter()
         .map(|signer| Witness {
             role: signer.role,
             key_id: signer.key_id,
             algorithm: signer.algorithm,
-            signature: vec![
-                0u8;
-                aegis_crypto::algorithm_info(signer.algorithm)
-                    .unwrap()
-                    .sig_len
-            ],
+            signature: {
+                let message = signing_message(signer.role, &prepared.intent_bytes);
+                if signer.algorithm == AlgorithmId::ML_DSA_65 {
+                    spend_lattice.sign(&message).unwrap()
+                } else {
+                    spend_hash.sign(&message).unwrap()
+                }
+            },
         })
         .collect();
-    let bytes = seal(&prepared.intent, witnesses).unwrap();
-    assert_eq!(apply(&state, &bytes).unwrap_err(), LedgerError::Signature);
+    // Reach each verifier independently: the other family's signature is
+    // valid. Two invalid signatures alone can stop at the first verifier.
+    for invalid in [AlgorithmId::ML_DSA_65, AlgorithmId::SLH_DSA_SHAKE_192S] {
+        let mut witnesses = valid_witnesses.clone();
+        for witness in &mut witnesses {
+            if witness.algorithm == invalid {
+                witness.signature.fill(0);
+            }
+        }
+        let bytes = seal(&prepared.intent, witnesses).unwrap();
+        assert_eq!(
+            apply(&state, &bytes).unwrap_err(),
+            LedgerError::Signature,
+            "invalid family {invalid:?} must be checked in the production library"
+        );
+        assert_eq!(state.commitment().unwrap(), before);
+    }
+    // The same intent succeeds with both real signatures, even with the
+    // attempted bypass environment variables still set.
+    let bytes = seal(&prepared.intent, valid_witnesses).unwrap();
+    let outcome = apply(&state, &bytes).unwrap();
+    assert_eq!(
+        outcome.state.account(id).unwrap().balance().atomic(),
+        balance - 1
+    );
+    assert_eq!(outcome.state.account(other).unwrap().balance().atomic(), 11);
+    assert_eq!(outcome.state.account(id).unwrap().nonce(), nonce + 1);
+    assert_ne!(outcome.state.commitment().unwrap(), before);
     assert_eq!(state.account(id).unwrap().balance().atomic(), balance);
     assert_eq!(state.account(id).unwrap().nonce(), nonce);
     assert_eq!(state.account(id).unwrap().spend().id().unwrap(), spend_id);

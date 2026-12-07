@@ -1019,6 +1019,10 @@ where
             break Err(NetError::Msg("write"));
         }
         tokio::select! {
+            _ = sync_deadline(fetch.waiting) => {
+                note_fault(&hub, SessionFault::Timeout);
+                break Err(NetError::Msg("sync request timed out"));
+            }
             incoming = frame_rx.recv() => {
                 let Some(incoming) = incoming else { break Ok(()) };
                 let frame = match incoming {
@@ -1509,11 +1513,27 @@ impl Drop for HandshakeSlot<'_> {
     }
 }
 
+async fn sync_deadline(waiting: Option<Instant>) {
+    match waiting {
+        Some(since) => {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                since + Duration::from_secs(15),
+            ))
+            .await
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 fn note_request(fetch: &mut Fetch, message: &Message) {
     match message {
-        Message::GetHeaders { .. } => fetch.expect_headers = true,
+        Message::GetHeaders { .. } => {
+            fetch.expect_headers = true;
+            fetch.waiting = Some(Instant::now());
+        }
         Message::GetBlocks(ids) => {
             fetch.expect_blocks = fetch.expect_blocks.saturating_add(ids.len() as u32);
+            fetch.waiting = Some(Instant::now());
         }
         Message::Ping(_) => fetch.expect_pong = true,
         _ => {}
@@ -1533,6 +1553,7 @@ fn charge_frame(
         Message::Headers(_) => {
             if fetch.expect_headers {
                 fetch.expect_headers = false;
+                fetch.waiting = None;
                 None
             } else {
                 Some(ViolationReason::Unexpected)
@@ -1762,6 +1783,58 @@ pub async fn hello_with_binding(hub: &Hub, exporter: &[u8]) -> Result<Message, N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unanswered_headers_expire_despite_live_pongs() {
+        let mut fetch = Fetch {
+            rounds: 0,
+            queued: VecDeque::new(),
+            waiting: None,
+            expect_headers: false,
+            expect_blocks: 0,
+            expect_pong: false,
+        };
+        note_request(
+            &mut fetch,
+            &Message::GetHeaders {
+                from_height: 1,
+                max: 64,
+            },
+        );
+        assert!(fetch.waiting.is_some());
+        // Model an outstanding request whose deadline is already due. Pings
+        // and valid pongs must not renew it or clear it.
+        let expired = Instant::now() - Duration::from_secs(16);
+        fetch.waiting = Some(expired);
+        let mut window = Instant::now();
+        let mut count = 0;
+        for nonce in 0..10 {
+            note_request(&mut fetch, &Message::Ping(nonce));
+            assert_eq!(
+                charge_frame(&mut fetch, &Message::Pong(nonce), &mut window, &mut count),
+                None
+            );
+            assert_eq!(fetch.waiting, Some(expired));
+        }
+        timeout(Duration::from_millis(100), sync_deadline(fetch.waiting))
+            .await
+            .unwrap();
+        assert_eq!(
+            charge_frame(
+                &mut fetch,
+                &Message::Headers(Vec::new()),
+                &mut window,
+                &mut count
+            ),
+            None
+        );
+        assert!(fetch.waiting.is_none());
+        assert!(
+            timeout(Duration::from_millis(10), sync_deadline(fetch.waiting))
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn admin_rpc_must_stay_on_loopback() {
