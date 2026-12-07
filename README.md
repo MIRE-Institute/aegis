@@ -16,6 +16,10 @@ This tree is a local devnet ledger: canonical encoding, the algorithm registry, 
 
 ## Build
 
+Development test evidence and its limitations are recorded in
+[`docs/VALIDATION_SUMMARY.md`](docs/VALIDATION_SUMMARY.md). Raw laboratory reports
+and generated node credentials are private local files excluded from tracking.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings

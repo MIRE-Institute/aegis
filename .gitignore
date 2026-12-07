@@ -1,3 +1,30 @@
 /target
 **/*.vault
 .DS_Store
+
+# Private laboratory evidence stays local. Publish reviewed summaries in docs/.
+/research/
+/private/
+
+# Generated identities, administrative credentials, and wallet inputs.
+**/peer.seed
+**/peer.key.der
+**/rpc.token
+**/pass
+**/passphrase
+**/passphrase.txt
+**/passphrase-*.txt
+.env
+.env.*
+!.env.example
+
+# Generated node homes and chain data.
+/deploy/devnet/data/
+/deploy/testnet/data/
+**/genesis.bin
+**/state.bin*
+**/pool.bin
+**/blocks/
+**/snapshots/
+**/seeds.txt
+**/pins/
