@@ -18,8 +18,8 @@ use aegis_ledger::{
 };
 use aegis_policy::Policy;
 use aegis_primitives::{
-    decode_account, encode_account, hex_encode, AlgorithmId, Amount, Family, HashPair, Role,
-    DEVNET_HRP, DEVNET_NETWORK_ID, MAX_TX_BYTES,
+    decode_account, encode_account, hex_decode, hex_encode, AlgorithmId, Amount, Family, HashPair,
+    NetworkId, Role, DEVNET_HRP, DEVNET_NETWORK_ID, MAX_TX_BYTES, TESTNET_HRP, TESTNET_NETWORK_ID,
 };
 use aegis_state::{descriptor, FeeSchedule, LedgerState, Status, DEVNET_TIMELOCK};
 use aegis_wallet::{generate_and_write, open_vault, OpenedVault};
@@ -66,6 +66,11 @@ enum Command {
         cmd: KeysCmd,
     },
     Devnet {
+        #[command(subcommand)]
+        cmd: DevnetCmd,
+    },
+    /// Private testnet. Units are valueless. Not a public network and not mainnet.
+    Testnet {
         #[command(subcommand)]
         cmd: DevnetCmd,
     },
@@ -263,17 +268,28 @@ enum NetCmd {
     },
     /// Listen, dial pinned peers, and serve loopback RPC.
     Run {
-        #[arg(long, default_value = "0.0.0.0:7443")]
-        listen: std::net::SocketAddr,
-        #[arg(long, default_value = "127.0.0.1:9732")]
-        rpc: std::net::SocketAddr,
-        /// Bind RPC on a non-loopback address. Admin routes still require the token.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        rpc: Option<std::net::SocketAddr>,
+        /// Bind the public RPC on a non-loopback address. Admin routes stay on loopback.
         #[arg(long)]
         rpc_public: bool,
+        /// Loopback socket for mine, pause, and metrics. Defaults to the public RPC when that RPC is already loopback.
+        #[arg(long)]
+        admin: Option<std::net::SocketAddr>,
         #[arg(long)]
         mine: bool,
-        #[arg(long, default_value_t = 2000)]
-        mine_interval_ms: u64,
+        #[arg(long)]
+        mine_interval_ms: Option<u64>,
+        /// `key=value` file. Does not replace a flag that was passed on the command line.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// One already-pinned peer, as `host:port,peer-id-hex`.
+        #[arg(long)]
+        seed: Vec<String>,
+        #[arg(long)]
+        log_json: bool,
     },
 }
 
@@ -295,6 +311,7 @@ fn run() -> Result<(), CliError> {
     match cli.cmd {
         Command::Keys { cmd } => keys(&cli.home, cmd),
         Command::Devnet { cmd } => devnet(&cli.home, cmd),
+        Command::Testnet { cmd } => testnet(&cli.home, cmd),
         Command::Account { cmd } => account(&cli.home, cmd),
         Command::Transfer(args) => transfer(&cli.home, args),
         Command::Tx { cmd } => tx(&cli.home, cmd),
@@ -321,15 +338,48 @@ fn net(home: &Path, cmd: NetCmd) -> Result<(), CliError> {
             listen,
             rpc,
             rpc_public,
+            admin,
             mine,
             mine_interval_ms,
+            config,
+            seed,
+            log_json,
         } => {
+            let file = config.as_deref().map(read_config).transpose()?;
+            let listen = listen
+                .or_else(|| env_addr("AEGIS_LISTEN"))
+                .or_else(|| file_addr(file.as_deref(), "listen"))
+                .unwrap_or_else(|| "0.0.0.0:7443".parse().unwrap());
+            let rpc = rpc
+                .or_else(|| env_addr("AEGIS_RPC"))
+                .or_else(|| file_addr(file.as_deref(), "rpc"))
+                .unwrap_or_else(|| "127.0.0.1:9732".parse().unwrap());
+            let admin = admin
+                .or_else(|| env_addr("AEGIS_ADMIN"))
+                .or_else(|| file_addr(file.as_deref(), "admin"))
+                .unwrap_or(rpc);
+            let mine = mine
+                || std::env::var("AEGIS_MINE").ok().as_deref() == Some("1")
+                || file_flag(file.as_deref(), "mine");
+            let log_json = log_json
+                || std::env::var("AEGIS_LOG").ok().as_deref() == Some("json")
+                || file_flag(file.as_deref(), "log_json");
+            let mine_interval_ms = mine_interval_ms
+                .or_else(|| env_u64("AEGIS_MINE_INTERVAL_MS"))
+                .or_else(|| file_u64(file.as_deref(), "mine_interval_ms"))
+                .unwrap_or(2_000);
+            let mut seeds = Vec::new();
+            for item in seed {
+                seeds.push(seed_arg(home, &item)?);
+            }
             let cfg = aegis_network::NetConfig {
                 home: home.to_path_buf(),
                 listen,
                 rpc,
                 rpc_public,
-                seeds: Vec::new(),
+                admin,
+                log_json,
+                seeds,
                 mine,
                 mine_interval: std::time::Duration::from_millis(mine_interval_ms),
                 shutdown: None,
@@ -369,56 +419,74 @@ fn keys(home: &Path, cmd: KeysCmd) -> Result<(), CliError> {
 
 fn devnet(home: &Path, cmd: DevnetCmd) -> Result<(), CliError> {
     match cmd {
-        DevnetCmd::Init {
-            allocation,
-            spend_mldsa,
-            spend_slh,
-            recovery_mldsa,
-            recovery_slh,
-            passphrase_file,
-        } => {
-            if home.join("state.bin").exists() {
-                return Err(fail("home already has a ledger"));
-            }
-            let pass = read_passphrase(&passphrase_file)?;
-            let names = [spend_mldsa, spend_slh, recovery_mldsa, recovery_slh];
-            let vaults = load_named(home, &names, pass.as_slice())?;
-            let spend = policy_from(&vaults[0], &vaults[1], Role::Spend)?;
-            let recovery = policy_from(&vaults[2], &vaults[3], Role::Recovery)?;
-            let salt = aegis_crypto::random_bytes::<32>().map_err(show)?;
-            let preimage =
-                descriptor(&DEVNET_NETWORK_ID, &salt, &spend, &recovery).map_err(show)?;
-            let pops = sign_pops(&vaults, &spend, &recovery, &preimage)?;
-            let established = establish(GenesisSpec {
-                network_id: DEVNET_NETWORK_ID,
-                timelock: DEVNET_TIMELOCK,
-                fees: FeeSchedule::ZERO,
-                allocation: Amount::new(allocation),
-                salt,
-                spend,
-                recovery,
-                pops,
-                consensus: ConsensusParams::devnet(),
-            })
-            .map_err(show)?;
-            Chain::initialize(home, &established.genesis_bytes, &established.state)
-                .map_err(show)?;
-            println!("result: accepted");
-            println!("network_id: {DEVNET_NETWORK_ID}");
-            println!(
-                "treasury_address: {}",
-                encode_account(DEVNET_HRP, &established.treasury).map_err(show)?
-            );
-            println!("supply_atomic: {allocation}");
-            println!("timelock_blocks: {DEVNET_TIMELOCK}");
-            println!("fee_schedule: zero");
-            println!("subsidy_atomic: 0");
-            println!("note: devnet units are valueless and must not be described as money");
-            println!("note: devnet proof-of-work target is the maximum; this is not hashpower security and not finality");
-            println!("note: a local operator can rewrite this disk; the easy target does not authenticate it");
-            Ok(())
+        DevnetCmd::Init { .. } => init_network(home, cmd, DEVNET_NETWORK_ID, DEVNET_HRP, "devnet"),
+    }
+}
+
+fn testnet(home: &Path, cmd: DevnetCmd) -> Result<(), CliError> {
+    match cmd {
+        DevnetCmd::Init { .. } => {
+            init_network(home, cmd, TESTNET_NETWORK_ID, TESTNET_HRP, "testnet")
         }
     }
+}
+
+fn init_network(
+    home: &Path,
+    cmd: DevnetCmd,
+    network_id: NetworkId,
+    hrp: &str,
+    label: &str,
+) -> Result<(), CliError> {
+    let DevnetCmd::Init {
+        allocation,
+        spend_mldsa,
+        spend_slh,
+        recovery_mldsa,
+        recovery_slh,
+        passphrase_file,
+    } = cmd;
+    if home.join("state.bin").exists() {
+        return Err(fail("home already has a ledger"));
+    }
+    let pass = read_passphrase(&passphrase_file)?;
+    let names = [spend_mldsa, spend_slh, recovery_mldsa, recovery_slh];
+    let vaults = load_named(home, &names, pass.as_slice())?;
+    let spend = policy_from(&vaults[0], &vaults[1], Role::Spend)?;
+    let recovery = policy_from(&vaults[2], &vaults[3], Role::Recovery)?;
+    let salt = aegis_crypto::random_bytes::<32>().map_err(show)?;
+    let preimage = descriptor(&network_id, &salt, &spend, &recovery).map_err(show)?;
+    let pops = sign_pops(&vaults, &spend, &recovery, &preimage)?;
+    let established = establish(GenesisSpec {
+        network_id,
+        timelock: DEVNET_TIMELOCK,
+        fees: FeeSchedule::ZERO,
+        allocation: Amount::new(allocation),
+        salt,
+        spend,
+        recovery,
+        pops,
+        consensus: ConsensusParams::devnet(),
+    })
+    .map_err(show)?;
+    Chain::initialize(home, &established.genesis_bytes, &established.state).map_err(show)?;
+    println!("result: accepted");
+    println!("network: {label}");
+    println!("network_id: {network_id}");
+    println!(
+        "treasury_address: {}",
+        encode_account(hrp, &established.treasury).map_err(show)?
+    );
+    println!("supply_atomic: {allocation}");
+    println!("timelock_blocks: {DEVNET_TIMELOCK}");
+    println!("fee_schedule: zero");
+    println!("subsidy_atomic: 0");
+    println!("note: {label} units are valueless and must not be described as money");
+    println!("note: the proof-of-work target is the maximum; this is not hashpower security and not finality");
+    println!(
+        "note: a local operator can rewrite this disk; the easy target does not authenticate it"
+    );
+    Ok(())
 }
 
 fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
@@ -431,7 +499,7 @@ fn account(home: &Path, cmd: AccountCmd) -> Result<(), CliError> {
             for account in state.accounts() {
                 println!(
                     "address: {}",
-                    encode_account(DEVNET_HRP, &account.id()).map_err(show)?
+                    encode_account(hrp_for(state), &account.id()).map_err(show)?
                 );
                 println!("balance_atomic: {}", account.balance().atomic());
                 println!("status: {}", status_name(account.status()));
@@ -886,7 +954,7 @@ fn print_account(state: &LedgerState, id: HashPair) -> Result<(), CliError> {
     let account = state.account(id).map_err(show)?;
     println!(
         "address: {}",
-        encode_account(DEVNET_HRP, &id).map_err(show)?
+        encode_account(hrp_for(state), &id).map_err(show)?
     );
     println!("account_id: {id}");
     println!("balance_atomic: {}", account.balance().atomic());
@@ -913,7 +981,85 @@ fn expiry_at(state: &LedgerState, offset: u64) -> Result<u64, CliError> {
 }
 
 fn parse_address(text: &str) -> Result<HashPair, CliError> {
-    decode_account(DEVNET_HRP, text).map_err(show)
+    decode_account(DEVNET_HRP, text)
+        .or_else(|_| decode_account(TESTNET_HRP, text))
+        .map_err(show)
+}
+
+fn hrp_for(state: &LedgerState) -> &'static str {
+    if state.network_id() == TESTNET_NETWORK_ID {
+        TESTNET_HRP
+    } else {
+        DEVNET_HRP
+    }
+}
+
+fn read_config(path: &Path) -> Result<Vec<(String, String)>, CliError> {
+    let text = fs::read_to_string(path).map_err(io)?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(fail(format!("bad config line: {line}")));
+        };
+        out.push((key.trim().to_string(), value.trim().to_string()));
+    }
+    Ok(out)
+}
+
+fn file_get<'a>(file: Option<&'a [(String, String)]>, key: &str) -> Option<&'a str> {
+    file.and_then(|rows| {
+        rows.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    })
+}
+
+fn env_addr(name: &str) -> Option<std::net::SocketAddr> {
+    std::env::var(name).ok().and_then(|text| text.parse().ok())
+}
+
+fn file_addr(file: Option<&[(String, String)]>, key: &str) -> Option<std::net::SocketAddr> {
+    file_get(file, key).and_then(|text| text.parse().ok())
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|text| text.parse().ok())
+}
+
+fn file_u64(file: Option<&[(String, String)]>, key: &str) -> Option<u64> {
+    file_get(file, key).and_then(|text| text.parse().ok())
+}
+
+fn file_flag(file: Option<&[(String, String)]>, key: &str) -> bool {
+    matches!(file_get(file, key), Some("1") | Some("true"))
+}
+
+fn seed_arg(home: &Path, text: &str) -> Result<aegis_network::Seed, CliError> {
+    let Some((addr, id_hex)) = text.split_once(',') else {
+        return Err(fail("seed must be host:port,peer-id-hex"));
+    };
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return Err(fail("seed address needs a port"));
+    };
+    let port: u16 = port.parse().map_err(|_| fail("seed port"))?;
+    let bytes = hex_decode(id_hex.trim()).map_err(|_| fail("seed peer id"))?;
+    let bytes: [u8; 96] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| fail("seed peer id"))?;
+    let peer_id = HashPair::from_bytes(bytes);
+    let cert_der =
+        fs::read(home.join("pins").join(format!("{}.cert", id_hex.trim()))).map_err(io)?;
+    Ok(aegis_network::Seed {
+        host: host.to_string(),
+        port,
+        peer_id,
+        cert_der,
+    })
 }
 
 fn vault_path(home: &Path, name: &str) -> Result<PathBuf, CliError> {

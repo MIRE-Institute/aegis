@@ -25,6 +25,7 @@ clap.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+aegis-crypto.workspace = true
 aegis-ledger.workspace = true
 aegis-network.workspace = true
 aegis-policy = { path = "../aegis-policy" }

@@ -1,0 +1,23 @@
+[Unit]
+Description=Aegis private testnet node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aegis
+Group=aegis
+StateDirectory=aegis
+ExecStart=/usr/local/bin/aegis --home /var/lib/aegis net run --rpc-public --config /etc/aegis/node.conf
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aegis
+
+[Install]
+WantedBy=multi-user.target

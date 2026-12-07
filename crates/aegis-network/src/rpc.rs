@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use aegis_primitives::{hex_decode, HashPair};
 
-use crate::node::{Hub, Seed};
+use crate::node::{Hub, MineRequest, Seed};
 use crate::NetError;
 
 #[derive(Serialize)]
@@ -28,21 +28,106 @@ struct StatusBody {
     invalid_txs: u64,
     invalid_blocks: u64,
     rejected_hellos: u64,
+    peer_disconnects: u64,
+    protocol_violations: u64,
     bad_frames: u64,
     paused: bool,
     peer_id: String,
+    state: String,
+    time: u64,
 }
 
-pub fn router(hub: Arc<Hub>) -> Router {
+#[derive(Serialize)]
+struct AccountBody {
+    balance_atomic: String,
+    nonce: u64,
+}
+
+#[derive(Serialize)]
+struct BlockBody {
+    height: u64,
+    previous: String,
+    time: u64,
+}
+
+fn base_routes() -> Router<Arc<Hub>> {
     Router::new()
+        .route("/health", get(health))
         .route("/status", get(status))
+        .route("/account/{id}", get(account))
+        .route("/block/{id}", get(block))
         .route("/tx", post(submit_tx))
+}
+
+pub fn public_router(hub: Arc<Hub>) -> Router {
+    base_routes()
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
+        .with_state(hub)
+}
+
+pub fn admin_router(hub: Arc<Hub>) -> Router {
+    base_routes()
+        .route("/metrics", get(metrics))
         .route("/admin/mine", post(mine))
         .route("/admin/pause", post(pause))
         .route("/admin/resume", post(resume))
+        .route("/admin/partition", post(partition))
         .route("/admin/seed", post(add_seed))
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
         .with_state(hub)
+}
+
+async fn health(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
+    if !hub.allow_public() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let view = hub.status().await;
+    Ok(format!(
+        "{{\"ok\":true,\"height\":{},\"synced\":{}}}\n",
+        view.height, view.synced
+    ))
+}
+
+async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
+    let view = hub.status().await;
+    let synced = u8::from(view.synced);
+    let paused = u8::from(view.paused);
+    Ok(format!(
+        "# HELP aegis_chain_height Canonical chain height.\n\
+         # TYPE aegis_chain_height gauge\n\
+         aegis_chain_height {height}\n\
+         # HELP aegis_peers Connected peers.\n\
+         # TYPE aegis_peers gauge\n\
+         aegis_peers {peers}\n\
+         # HELP aegis_synced 1 when no connected peer advertises a better tip.\n\
+         # TYPE aegis_synced gauge\n\
+         aegis_synced {synced}\n\
+         # HELP aegis_paused 1 when the process is not dialing.\n\
+         # TYPE aegis_paused gauge\n\
+         aegis_paused {paused}\n\
+         # HELP aegis_mempool_txs Transactions in the local pool.\n\
+         # TYPE aegis_mempool_txs gauge\n\
+         aegis_mempool_txs {txs}\n\
+         # HELP aegis_peer_disconnects Closed sockets and handshake timeouts.\n\
+         # TYPE aegis_peer_disconnects counter\n\
+         aegis_peer_disconnects {disconnects}\n\
+         # HELP aegis_protocol_violations Malformed frames and rejected handshakes.\n\
+         # TYPE aegis_protocol_violations counter\n\
+         aegis_protocol_violations {violations}\n\
+         # HELP aegis_invalid_blocks Blocks rejected by consensus.\n\
+         # TYPE aegis_invalid_blocks counter\n\
+         aegis_invalid_blocks {blocks}\n\
+         # HELP aegis_rejected_hellos Hellos that failed authentication.\n\
+         # TYPE aegis_rejected_hellos counter\n\
+         aegis_rejected_hellos {hellos}\n",
+        height = view.height,
+        peers = view.peers,
+        txs = view.mempool_txs,
+        disconnects = view.peer_disconnects,
+        violations = view.protocol_violations,
+        blocks = view.invalid_blocks,
+        hellos = view.rejected_hellos,
+    ))
 }
 
 async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusCode> {
@@ -61,9 +146,48 @@ async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusC
         invalid_txs: view.invalid_txs,
         invalid_blocks: view.invalid_blocks,
         rejected_hellos: view.rejected_hellos,
+        peer_disconnects: view.peer_disconnects,
+        protocol_violations: view.protocol_violations,
         bad_frames: view.bad_frames,
         paused: view.paused,
         peer_id: view.peer_id,
+        state: view.state,
+        time: view.time,
+    }))
+}
+
+async fn block(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+) -> Result<Json<BlockBody>, StatusCode> {
+    if !hub.allow_public() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let id = parse_peer_id(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Some((height, previous, time)) = hub.block(id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(BlockBody {
+        height,
+        previous: previous.to_string(),
+        time,
+    }))
+}
+
+async fn account(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+) -> Result<Json<AccountBody>, StatusCode> {
+    if !hub.allow_public() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let id = parse_peer_id(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Some((balance, nonce)) = hub.account(id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(AccountBody {
+        balance_atomic: balance.to_string(),
+        nonce,
     }))
 }
 
@@ -81,12 +205,70 @@ async fn submit_tx(
     }
 }
 
-async fn mine(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Result<String, StatusCode> {
+async fn mine(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<String, StatusCode> {
     authorize(&hub, &headers)?;
-    match hub.mine_once().await {
+    let request = parse_mine(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    match hub.mine_with(request).await {
         Ok(text) => Ok(text),
         Err(err) => Ok(format!("error: {err}\n")),
     }
+}
+
+async fn partition(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<String, StatusCode> {
+    authorize(&hub, &headers)?;
+    let text = std::str::from_utf8(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut peers = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        peers.push(parse_peer_id(line).map_err(|_| StatusCode::BAD_REQUEST)?);
+    }
+    let count = peers.len();
+    if count == 0 {
+        hub.set_partition(None).await;
+        Ok("partition cleared\n".to_string())
+    } else {
+        hub.set_partition(Some(peers)).await;
+        Ok(format!("partition {count}\n"))
+    }
+}
+
+fn parse_mine(body: &[u8]) -> Result<MineRequest, NetError> {
+    if body.is_empty() {
+        return Ok(MineRequest::default());
+    }
+    let text = std::str::from_utf8(body).map_err(|_| NetError::Msg("mine request"))?;
+    let mut request = MineRequest::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            return Err(NetError::Msg("mine request"));
+        };
+        match key {
+            "nonce" => {
+                request.nonce_start = value.parse().map_err(|_| NetError::Msg("mine request"))?;
+            }
+            "timestamp" => {
+                request.timestamp = Some(value.parse().map_err(|_| NetError::Msg("mine request"))?);
+            }
+            "parent" => request.parent = Some(parse_peer_id(value)?),
+            _ => return Err(NetError::Msg("mine request")),
+        }
+    }
+    Ok(request)
 }
 
 async fn pause(

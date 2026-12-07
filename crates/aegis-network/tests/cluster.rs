@@ -263,6 +263,8 @@ async fn start(home: &Path) -> Running {
         listen: "127.0.0.1:0".parse().unwrap(),
         rpc: "127.0.0.1:0".parse().unwrap(),
         rpc_public: false,
+        admin: "127.0.0.1:0".parse().unwrap(),
+        log_json: false,
         seeds: Vec::new(),
         mine: false,
         mine_interval: Duration::from_secs(60),

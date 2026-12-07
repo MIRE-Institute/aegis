@@ -1,0 +1,26 @@
+# Three processes on one Docker network. This is not a multi-site deployment.
+# Peer port 7443 stays on the compose network. Status RPC is published on the
+# host loopback. The admin port is not published.
+
+services:
+  node0:
+    image: aegis-testnet
+    user: "10001:10001"
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9732", "--rpc-public", "--admin", "127.0.0.1:9733", "--mine", "--mine-interval-ms", "60000", "--log-json"]
+    volumes: ["./data/node0:/data"]
+    ports: ["127.0.0.1:9740:9732"]
+  node1:
+    image: aegis-testnet
+    user: "10001:10001"
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9732", "--rpc-public", "--admin", "127.0.0.1:9733", "--log-json"]
+    volumes: ["./data/node1:/data"]
+    ports: ["127.0.0.1:9741:9732"]
+  node2:
+    image: aegis-testnet
+    user: "10001:10001"
+    command:
+      ["--home", "/data", "net", "run", "--listen", "0.0.0.0:7443", "--rpc", "0.0.0.0:9732", "--rpc-public", "--admin", "127.0.0.1:9733", "--log-json"]
+    volumes: ["./data/node2:/data"]
+    ports: ["127.0.0.1:9742:9732"]

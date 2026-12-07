@@ -8,7 +8,7 @@
 
 mod address;
 
-pub use address::{decode_account, encode_account, AddressError, DEVNET_HRP};
+pub use address::{decode_account, encode_account, AddressError, DEVNET_HRP, TESTNET_HRP};
 
 use core::fmt;
 
@@ -66,7 +66,13 @@ pub mod domain {
 pub const DEVNET_NETWORK_ID: NetworkId =
     NetworkId::from_bytes(*b"AEGIS-DEVNET-NETWORK-ID-V1!!!!!!");
 
+/// Private testnet identifier. Distinct from devnet so a signed transaction
+/// cannot be applied on the other network. Not a mainnet id. Units are valueless.
+pub const TESTNET_NETWORK_ID: NetworkId =
+    NetworkId::from_bytes(*b"AEGIS-TESTNET-NETWORK-ID-V1!!!!!");
+
 const _: () = assert!(b"AEGIS-DEVNET-NETWORK-ID-V1!!!!!!".len() == 32);
+const _: () = assert!(b"AEGIS-TESTNET-NETWORK-ID-V1!!!!!".len() == 32);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NetworkId([u8; 32]);
@@ -322,5 +328,7 @@ mod tests {
     fn devnet_network_id_is_32_explicit_bytes() {
         assert_eq!(DEVNET_NETWORK_ID.as_bytes().len(), 32);
         assert_ne!(*DEVNET_NETWORK_ID.as_bytes(), [0u8; 32]);
+        assert_ne!(TESTNET_NETWORK_ID, DEVNET_NETWORK_ID);
+        assert_eq!(TESTNET_NETWORK_ID.as_bytes().len(), 32);
     }
 }

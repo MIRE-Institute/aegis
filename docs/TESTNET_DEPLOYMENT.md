@@ -1,0 +1,99 @@
+# Private testnet deployment
+
+This is a private network. Testnet units are valueless. They are not money. The proof-of-work target is the maximum, which is not hashpower security and not finality. A public mainnet is not described here.
+
+The network id is the 32-byte ASCII value `AEGIS-TESTNET-NETWORK-ID-V1!!!!!`. The address prefix is `aegistest`. A transaction signed for the devnet id `AEGIS-DEVNET-NETWORK-ID-V1!!!!!!` is rejected before signature verification. The two networks do not share a ledger.
+
+## What a node is
+
+Each machine runs one `aegis` process with its own home directory. The process listens for pinned peers, serves a public status RPC, and keeps mine, pause, partition, seed, and metrics on a loopback socket. Peers authenticate with TLS 1.3, the hybrid group X25519MLKEM768 only, an ML-DSA-65 certificate, and a second fips204 ML-DSA-65 signature over the TLS exporter. An unpinned certificate is refused. Seeds have no ledger authority.
+
+A new machine does not copy another machine's block files or tip state. It receives the genesis manifest and the height-0 snapshot, then downloads later blocks and checks them with `Chain::ingest`.
+
+## Install
+
+Build the locked release binary and record its checksum:
+
+```sh
+scripts/release-checksum.sh
+```
+
+The script prints `sha256sum` of `target/release/aegis`. Copy that binary to each machine, as `/usr/local/bin/aegis`, and compare the checksum before starting it. The checksum is the artifact from that build. It is not a claim that every compiler emits identical bytes.
+
+The container image is `deploy/testnet/Dockerfile`. The runtime user is uid 10001, not root. The image stops on SIGTERM.
+
+```sh
+docker build -f deploy/testnet/Dockerfile -t aegis-testnet .
+```
+
+On a Linux host without Docker, install a systemd unit from `deploy/testnet/aegis.service`. Create the system user and the config directory, then install the example `deploy/testnet/node.conf` as `/etc/aegis/node.conf`. `StateDirectory=aegis` keeps the ledger in `/var/lib/aegis`. The unit restarts on failure and sends SIGTERM, which the process handles.
+
+## Genesis
+
+Genesis is created once, on one machine, from four vaults. That step signs SLH-DSA-SHAKE-192s proofs of possession. It is slow. The allocation is an integer count of valueless units.
+
+```sh
+aegis --home /var/lib/aegis keys generate --name spend-mldsa --algorithm mldsa65 --passphrase-file /var/lib/aegis/pass
+aegis --home /var/lib/aegis keys generate --name spend-slh --algorithm slh-shake-192s --passphrase-file /var/lib/aegis/pass
+aegis --home /var/lib/aegis keys generate --name recovery-mldsa --algorithm mldsa65 --passphrase-file /var/lib/aegis/pass
+aegis --home /var/lib/aegis keys generate --name recovery-slh --algorithm slh-shake-192s --passphrase-file /var/lib/aegis/pass
+aegis --home /var/lib/aegis testnet init \
+  --allocation 1000000 \
+  --spend-mldsa spend-mldsa --spend-slh spend-slh \
+  --recovery-mldsa recovery-mldsa --recovery-slh recovery-slh \
+  --passphrase-file /var/lib/aegis/pass
+```
+
+Keep the passphrase file off the command line of long-running processes. Mode `0600` is appropriate. Do not commit it.
+
+## Join another machine
+
+On the new machine, bootstrap copies genesis and the height-0 snapshot only:
+
+```sh
+aegis --home /var/lib/aegis net bootstrap --from <path-to-genesis-home>
+```
+
+The path may be a copy of `genesis.bin` and `snapshots/` from the genesis operator, carried out of band. It must not be a copy of that operator's current `state.bin` or block files. After bootstrap, `aegis --home /var/lib/aegis chain status` reports height 0.
+
+Create the transport identity and exchange pins. `net id` prints the peer id and writes `peer.cert.der`. On each home, `pins/<peer-id>.cert` is the other peer's certificate, and `seeds.txt` contains one line per peer:
+
+```text
+203.0.113.10:7443 <peer-id hex>
+```
+
+A peer can also be added at runtime with `POST /admin/seed` on the loopback admin port, or passed as `--seed host:port,peer-id-hex` when the pin file is already present. Discovery messages update the address of a peer that is already pinned. They do not add a new identity.
+
+## Run
+
+```sh
+aegis --home /var/lib/aegis net run --rpc-public --config /etc/aegis/node.conf
+```
+
+`node.conf` sets the listen address, the public RPC, the loopback admin port, JSON logs, and unattended mining. Command-line flags win over `AEGIS_LISTEN`, `AEGIS_RPC`, `AEGIS_ADMIN`, `AEGIS_MINE`, `AEGIS_MINE_INTERVAL_MS`, and `AEGIS_LOG`. Those variables win over the file. The process does not read a `.env` file.
+
+`--mine` produces blocks on an interval. The example uses 60000 ms. Devnet proof of work at the maximum target makes that interval the thing that paces blocks, not a search for a rare hash. Leave mining on one or a few operators. Every honest node still checks the blocks it receives.
+
+Public routes, rate-limited, are `GET /health`, `GET /status`, `GET /account/<id>`, `GET /block/<id>`, and `POST /tx`. Admin routes and `GET /metrics` are on the loopback admin port. A public bind refuses to serve them. Metrics are Prometheus text. Health is a small JSON document with `ok`, `height`, and `synced`.
+
+Logs go to stderr. `log_json=true` or `AEGIS_LOG=json` selects JSON lines. `RUST_LOG` selects the tracing filter. The default filter is `info`.
+
+SIGTERM and SIGINT stop the accept, dial, mine, and RPC tasks. A torn tip file is recovered from the backup on the next open. Open checks header linkage, proof of work, and the stored state root. It does not re-execute SLH-DSA transactions.
+
+## Firewall
+
+Allow TCP `7443` from the other operators' addresses only. Do not expose it to the whole internet if the peer set is known.
+
+The public RPC, if you publish it, is status and transaction submission. Bind it to an address you intend to publish, and keep the admin port on `127.0.0.1`. Do not publish `9733` or whichever admin port `node.conf` sets.
+
+No port receives a private key. The bearer token in `rpc.token` is mode `0600` and is created on first start. Treat it as an operator secret. The transport seed in `peer.seed` is a peer identity, not an account vault.
+
+## Local three-process stand-in
+
+`deploy/testnet/compose.yaml` runs three containers on one Docker network. It is a way to rehearse pins and ports. It is not a deployment across separate physical machines or separate internet connections. Host status URLs are `127.0.0.1:9740` through `127.0.0.1:9742`. Admin stays inside each container at `127.0.0.1:9733`.
+
+The data directories must be writable by uid 10001 before `docker compose` starts.
+
+## What this deployment is not
+
+It is not a public testnet, not a mainnet, and not a statement that the devnet target secures the chain. Several operators at this target can still disagree with a later operator who has more work, and a person who can rewrite a disk can rewrite that disk. Consensus signatures remain fips204 ML-DSA-65 and fips205 SLH-DSA-SHAKE-192s. The binary has no flag that accepts a signature without checking it.

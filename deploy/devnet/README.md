@@ -15,7 +15,13 @@ AEGIS=/path/to/aegis deploy/devnet/prepare.sh /path/to/source-home
 docker compose -f deploy/devnet/compose.yaml up
 ```
 
-`node0` mines. The others sync. Host RPC is `127.0.0.1:9730` through `127.0.0.1:9734`. `GET /status` needs no token. `POST /admin/mine`, `/admin/pause`, and `/admin/resume` use `Authorization: Bearer` and the token in `deploy/devnet/data/nodeN/rpc.token`.
+`node0` mines. The others sync. Host status RPC is `127.0.0.1:9730` through `127.0.0.1:9734`. `GET /status` and `GET /health` need no token. Admin routes are inside the container on `127.0.0.1:9749` and are not published. From the host:
+
+```sh
+docker compose -f deploy/devnet/compose.yaml exec node0 \
+  curl -s -H "Authorization: Bearer $(cat /data/rpc.token)" \
+  http://127.0.0.1:9749/admin/pause
+```
 
 Pausing a process drops its peers and keeps mining if that process was started with `--mine`. Resuming dials the pinned seeds again. Fork choice is still the heavier chain.
 

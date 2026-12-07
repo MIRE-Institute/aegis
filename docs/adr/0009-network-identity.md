@@ -9,7 +9,7 @@ The network id is inside every signed intent. If it were a hash of the genesis f
 
 ## Decision
 
-`DEVNET_NETWORK_ID` is the explicit 32-byte ASCII value `AEGIS-DEVNET-NETWORK-ID-V1!!!!!!`. Genesis hashes include it as an input. Testnet and mainnet constants are not allocated. Wallet prefixes: devnet `aegisdev`. There is no mainnet prefix in this tree.
+`DEVNET_NETWORK_ID` is the explicit 32-byte ASCII value `AEGIS-DEVNET-NETWORK-ID-V1!!!!!!`. `TESTNET_NETWORK_ID` is `AEGIS-TESTNET-NETWORK-ID-V1!!!!!`. Genesis hashes include the id as an input. A transaction signed for one id is rejected by the other before signature verification. Wallet prefixes: devnet `aegisdev`, private testnet `aegistest`. There is no mainnet prefix in this tree. The testnet id is for a private deployment. It is not a public launch and not a mainnet id.
 
 Cross-network intents fail before signature verification.
 

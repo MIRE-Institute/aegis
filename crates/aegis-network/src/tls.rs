@@ -77,6 +77,30 @@ pub fn require_hybrid(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_provider_does_not_offer_a_classical_group_or_tls12() {
+        let provider = provider().unwrap();
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert!(provider.cipher_suites.iter().all(|suite| {
+            matches!(
+                suite.suite(),
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                    | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            )
+        }));
+        assert!(require_hybrid(Some(provider.kx_groups[0])).is_ok());
+        assert!(require_hybrid(None).is_err());
+    }
+}
+
 fn identity_key(identity: &Identity) -> Result<PrivateKeyDer<'static>, NetError> {
     Ok(PrivateKeyDer::Pkcs8(identity.key_der().to_vec().into()))
 }

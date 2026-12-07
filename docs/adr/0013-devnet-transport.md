@@ -17,7 +17,10 @@ Peers have to move blocks between processes without a homemade handshake and wit
 - Cipher suites are TLS 1.3 AES-256-GCM and ChaCha20-Poly1305. TLS 1.2 is not offered.
 - Frames are `u32` length plus payload. A length above 4 MiB plus 64 KiB is rejected before the body is allocated. Sync is headers, then block bodies, then `Chain::ingest`. A node is synced when no connected peer advertises a better tip.
 - The mempool is 128 MiB total and 32 transactions per account. A future nonce is rejected. The same nonce cannot replace a pooled transaction. Admission calls `aegis_ledger::apply`.
-- RPC binds to loopback unless `--rpc-public` is set. Public routes are rate-limited. `mine`, `pause`, `resume`, and adding a pin require the bearer token in `rpc.token`. The RPC body is a transaction or a pin. It is not a private key.
+- RPC binds to loopback unless `--rpc-public` is set. Public routes are rate-limited. `mine`, `pause`, `resume`, `partition`, and adding a pin require the bearer token in `rpc.token`. The RPC body is a transaction, a pin, or a miner parameter. It is not a private key.
+- `POST /admin/partition` limits which pinned peers stay connected. An empty body clears it. Mining continues. Dropped sockets are not a consensus bypass.
+- A reorg returns user transactions from blocks that left the canonical chain to the mempool. Admission still calls `apply`. A spent nonce is not put back.
+- Header sync of a preferred tip at the same height, or a shorter heavier tip, starts far enough back to include the fork.
 
 aws-lc-rs contains unsafe code inside that crate. First-party crates still forbid unsafe. Consensus signatures remain fips204 and fips205. The TLS certificate and the exporter signature are two ML-DSA implementations, not two algorithm families.
 

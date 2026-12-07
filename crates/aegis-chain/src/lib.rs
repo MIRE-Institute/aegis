@@ -78,6 +78,12 @@ pub struct Outcome {
     pub became_canonical: bool,
 }
 
+/// Height, previous block id, and timestamp from a stored block encoding.
+pub fn header_view(bytes: &[u8]) -> Option<(u64, HashPair, u64)> {
+    let header = Header::parse(bytes)?;
+    Some((header.height, header.previous, header.timestamp))
+}
+
 impl Chain {
     pub fn initialize(
         home: &Path,
@@ -155,11 +161,35 @@ impl Chain {
         recipient: HashPair,
     ) -> Result<Outcome, ChainError> {
         let parent = self.tip_id();
-        let timestamp = self
+        let timestamp = self.scheduled_time(parent)?;
+        self.mine_on(parent, timestamp, recipient, transactions, 0)
+    }
+
+    /// Timestamp `mine` would use for a child of `parent`.
+    pub fn scheduled_time(&self, parent: HashPair) -> Result<u64, ChainError> {
+        Ok(self
             .parent_time(parent)?
             .saturating_add(self.view.consensus.ideal_block_seconds)
-            .max(self.median_time(parent)?.saturating_add(1));
-        self.mine_on(parent, timestamp, recipient, transactions, 0)
+            .max(self.median_time(parent)?.saturating_add(1)))
+    }
+
+    pub fn canonical_ids(&self) -> &[HashPair] {
+        &self.ids
+    }
+
+    pub fn tip_time(&self) -> u64 {
+        self.ids
+            .last()
+            .map(|id| self.records[id].header.timestamp)
+            .unwrap_or(self.view.consensus.genesis_time)
+    }
+
+    /// User transactions in a stored block. The coinbase is not included.
+    pub fn user_transactions(&self, id: HashPair) -> Option<Vec<Vec<u8>>> {
+        let record = self.records.get(&id)?;
+        let body = record.bytes.get(HEADER_LEN..)?;
+        let (_, transactions) = decode_body(body).ok()?;
+        Some(transactions)
     }
 
     pub fn mine_on(
@@ -845,6 +875,83 @@ mod tests {
         );
         assert!(chain.mine(vec![vec![1, 2, 3]], treasury).is_err());
         assert_eq!(chain.height(), 3);
+    }
+
+    #[test]
+    fn a_shorter_chain_can_carry_more_work_than_a_taller_one() {
+        let (mut chain, treasury, _) = started_with_half_life(30);
+        let tall_tip = {
+            chain.mine(Vec::new(), treasury).unwrap();
+            chain.mine(Vec::new(), treasury).unwrap();
+            chain.mine(Vec::new(), treasury).unwrap();
+            chain.tip_id()
+        };
+        let tall_work = chain.cumulative_work();
+        assert_eq!(chain.height(), 3);
+        let time = chain.view().consensus.genesis_time;
+        let genesis = chain.genesis_id();
+        let first = chain
+            .mine_on(genesis, time + 1, treasury, Vec::new(), 0)
+            .unwrap();
+        assert!(!first.became_canonical);
+        let second = chain
+            .mine_on(first.id, time + 2, treasury, Vec::new(), 0)
+            .unwrap();
+        assert!(second.became_canonical);
+        assert_eq!(chain.height(), 2);
+        assert!(chain.cumulative_work() > tall_work);
+        assert_ne!(chain.tip_id(), tall_tip);
+        assert_eq!(
+            chain.state().account(treasury).unwrap().balance().atomic(),
+            1_000
+        );
+        assert_eq!(chain.state().account(treasury).unwrap().nonce(), 0);
+    }
+
+    fn started_with_half_life(half_life: u64) -> (Chain, HashPair, Vec<u8>) {
+        let spend = Policy::seal(
+            Role::Spend,
+            vec![
+                (AlgorithmId::ML_DSA_65, vec![0x11; 1952]),
+                (AlgorithmId::SLH_DSA_SHAKE_192S, vec![0x22; 48]),
+            ],
+        )
+        .unwrap();
+        let recovery = Policy::seal(
+            Role::Recovery,
+            vec![
+                (AlgorithmId::ML_DSA_65, vec![0x33; 1952]),
+                (AlgorithmId::SLH_DSA_SHAKE_192S, vec![0x44; 48]),
+            ],
+        )
+        .unwrap();
+        let mut consensus = params(0, 100);
+        consensus.half_life_seconds = half_life;
+        let spec = GenesisSpec {
+            network_id: DEVNET_NETWORK_ID,
+            timelock: DEVNET_TIMELOCK,
+            fees: FeeSchedule::ZERO,
+            allocation: Amount::new(1_000),
+            salt: [4u8; 32],
+            spend: spend.clone(),
+            recovery: recovery.clone(),
+            pops: Vec::new(),
+            consensus,
+        };
+        let (bytes, commitment) = serialize_genesis(&spec).unwrap();
+        let treasury =
+            derive_account_id(&DEVNET_NETWORK_ID, &[4u8; 32], &spend, &recovery).unwrap();
+        let account = Account::genesis(treasury, Amount::new(1_000), spend, recovery).unwrap();
+        let state = LedgerState::from_accounts(
+            DEVNET_NETWORK_ID,
+            DEVNET_TIMELOCK,
+            FeeSchedule::ZERO,
+            treasury,
+            commitment,
+            vec![account],
+        )
+        .unwrap();
+        (Chain::in_memory(&bytes, state).unwrap(), treasury, bytes)
     }
 
     #[test]

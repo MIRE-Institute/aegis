@@ -13,6 +13,8 @@ const BECH32M_CONST: u32 = 0x2bc830a3;
 const GENERATORS: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
 
 pub const DEVNET_HRP: &str = "aegisdev";
+/// Display prefix for the private testnet. Not a mainnet prefix.
+pub const TESTNET_HRP: &str = "aegistest";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AddressError {

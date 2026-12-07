@@ -3,7 +3,7 @@
 //! A node is fully synced when no connected peer advertises a better tip.
 //! Header batches are bounded. Block bodies are applied through `Chain::ingest`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::{sleep, timeout};
 
-use crate::frame::{read_frame, write_frame, MAX_FRAME};
+use crate::frame::{classify_io, read_frame, write_frame, FrameFault, MAX_FRAME};
 use crate::identity::{
     self, ensure_identity, verify_binding, Identity, EXPORTER_LABEL, EXPORTER_LEN,
 };
@@ -42,6 +42,8 @@ const MAX_QUEUED_BLOCKS: usize = 256;
 const BAN_SCORE: i32 = -40;
 const BAN_FOR: Duration = Duration::from_secs(600);
 const PUBLIC_RPS: usize = 60;
+/// Frames accepted from one connection in one second. Excess is a violation.
+const MAX_FRAMES_PER_SEC: u32 = 64;
 
 #[derive(Clone)]
 pub struct Seed {
@@ -56,6 +58,9 @@ pub struct NetConfig {
     pub listen: SocketAddr,
     pub rpc: SocketAddr,
     pub rpc_public: bool,
+    /// Loopback only. Admin routes are not served on a public RPC socket.
+    pub admin: SocketAddr,
+    pub log_json: bool,
     pub seeds: Vec<Seed>,
     pub mine: bool,
     pub mine_interval: Duration,
@@ -66,7 +71,15 @@ pub struct NetConfig {
 pub struct Bound {
     pub listen: SocketAddr,
     pub rpc: SocketAddr,
+    pub admin: SocketAddr,
     pub peer_id: HashPair,
+}
+
+#[derive(Default)]
+pub struct MineRequest {
+    pub parent: Option<HashPair>,
+    pub timestamp: Option<u64>,
+    pub nonce_start: u64,
 }
 
 pub struct Status {
@@ -80,9 +93,16 @@ pub struct Status {
     pub invalid_txs: u64,
     pub invalid_blocks: u64,
     pub rejected_hellos: u64,
+    /// Closed sockets and handshake timeouts. Not a malformed message.
+    pub peer_disconnects: u64,
+    /// Illegal lengths, undecodable frames, and failed handshakes that are not a close.
+    pub protocol_violations: u64,
+    /// `peer_disconnects + protocol_violations`. Kept so older status readers still parse.
     pub bad_frames: u64,
     pub paused: bool,
     pub peer_id: String,
+    pub state: String,
+    pub time: u64,
 }
 
 struct PeerLink {
@@ -135,7 +155,8 @@ struct Counters {
     invalid_txs: u64,
     invalid_blocks: u64,
     rejected_hellos: u64,
-    bad_frames: u64,
+    peer_disconnects: u64,
+    protocol_violations: u64,
 }
 
 pub struct Hub {
@@ -144,6 +165,8 @@ pub struct Hub {
     pool: Mutex<Mempool>,
     peers: Mutex<PeerTable>,
     seeds: Mutex<Vec<Seed>>,
+    /// `None` allows every pinned peer. `Some` is the only set this process will keep.
+    allow: Mutex<Option<BTreeSet<HashPair>>>,
     pause: watch::Sender<bool>,
     pause_rx: watch::Receiver<bool>,
     mining: AtomicBool,
@@ -194,28 +217,57 @@ pub fn run_blocking(mut cfg: NetConfig) -> Result<(), NetError> {
     runtime.block_on(async move {
         if cfg.shutdown.is_none() {
             let (tx, rx) = watch::channel(false);
+            let ctrl = tx.clone();
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
-                let _ = tx.send(true);
+                let _ = ctrl.send(true);
             });
+            #[cfg(unix)]
+            {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut term) =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    else {
+                        return;
+                    };
+                    let _ = term.recv().await;
+                    let _ = tx.send(true);
+                });
+            }
+            #[cfg(not(unix))]
+            drop(tx);
             cfg.shutdown = Some(rx);
         }
         run(cfg).await
     })
 }
 
+pub fn check_admin_bind(addr: SocketAddr) -> Result<(), NetError> {
+    if addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(NetError::Msg("admin RPC must bind to a loopback address"))
+    }
+}
+
 pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".parse().unwrap_or_default()),
-        )
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info".parse().unwrap_or_default());
+    if cfg.log_json {
+        let _ = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
     if !cfg.rpc.ip().is_loopback() && !cfg.rpc_public {
         return Err(NetError::Msg(
             "refusing a non-loopback RPC bind without --rpc-public",
         ));
     }
+    check_admin_bind(cfg.admin)?;
     let shutdown = cfg.shutdown.clone().ok_or(NetError::Msg("shutdown"))?;
     let chain = Chain::open(&cfg.home)?;
     let mut pool = Mempool::default();
@@ -236,6 +288,7 @@ pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
         pool: Mutex::new(pool),
         peers: Mutex::new(PeerTable::new()),
         seeds: Mutex::new(seeds),
+        allow: Mutex::new(None),
         pause,
         pause_rx,
         mining: AtomicBool::new(cfg.mine),
@@ -256,21 +309,46 @@ pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
         .store(listen_addr.port() as usize, AtomicOrdering::Relaxed);
     let rpc_listener = tokio::net::TcpListener::bind(cfg.rpc).await?;
     let rpc_addr = rpc_listener.local_addr()?;
+    let public_rpc = cfg.rpc_public || !rpc_addr.ip().is_loopback();
+    let (admin_addr, admin_task) = if public_rpc || cfg.admin != cfg.rpc {
+        let admin_listener = tokio::net::TcpListener::bind(cfg.admin).await?;
+        let admin_addr = admin_listener.local_addr()?;
+        check_admin_bind(admin_addr)?;
+        let admin_hub = Arc::clone(&hub);
+        let admin_shutdown = hub.shutdown.clone();
+        let task = tokio::spawn(async move {
+            let app = rpc::admin_router(admin_hub);
+            let mut stop = admin_shutdown;
+            let _ = axum::serve(admin_listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop.wait_for(|flag| *flag).await;
+                })
+                .await;
+        });
+        (admin_addr, Some(task))
+    } else {
+        (rpc_addr, None)
+    };
     if let Some(bound) = cfg.bound {
         let _ = bound.send(Bound {
             listen: listen_addr,
             rpc: rpc_addr,
+            admin: admin_addr,
             peer_id: hub.identity.peer_id(),
         });
     }
-    print_banner(&hub, listen_addr, rpc_addr)?;
+    print_banner(&hub, listen_addr, rpc_addr, admin_addr)?;
     let accept = tokio::spawn(accept_loop(Arc::clone(&hub), listener));
     let dial = tokio::spawn(dial_loop(Arc::clone(&hub)));
     let mine = tokio::spawn(mine_loop(Arc::clone(&hub)));
     let rpc_hub = Arc::clone(&hub);
     let rpc_shutdown = hub.shutdown.clone();
     let rpc = tokio::spawn(async move {
-        let app = rpc::router(rpc_hub);
+        let app = if public_rpc {
+            rpc::public_router(rpc_hub)
+        } else {
+            rpc::admin_router(rpc_hub)
+        };
         let mut stop = rpc_shutdown;
         let _ = axum::serve(rpc_listener, app)
             .with_graceful_shutdown(async move {
@@ -284,15 +362,24 @@ pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
     dial.abort();
     mine.abort();
     rpc.abort();
+    if let Some(task) = admin_task {
+        task.abort();
+    }
     Ok(())
 }
 
-fn print_banner(hub: &Hub, listen: SocketAddr, rpc: SocketAddr) -> Result<(), NetError> {
+fn print_banner(
+    hub: &Hub,
+    listen: SocketAddr,
+    rpc: SocketAddr,
+    admin: SocketAddr,
+) -> Result<(), NetError> {
     let mut out = std::io::stdout();
     use std::io::Write;
     writeln!(out, "peer_id: {}", hub.identity.peer_id())?;
     writeln!(out, "listen: {listen}")?;
     writeln!(out, "rpc: {rpc}")?;
+    writeln!(out, "admin: {admin}")?;
     writeln!(
         out,
         "note: peer transport is TLS 1.3, X25519MLKEM768 only, ML-DSA-65 certificates, plus an fips204 signature over the exporter"
@@ -342,10 +429,31 @@ impl Hub {
             invalid_txs: stats.invalid_txs,
             invalid_blocks: stats.invalid_blocks,
             rejected_hellos: stats.rejected_hellos,
-            bad_frames: stats.bad_frames,
+            peer_disconnects: stats.peer_disconnects,
+            protocol_violations: stats.protocol_violations,
+            bad_frames: stats.peer_disconnects + stats.protocol_violations,
             paused,
             peer_id: self.identity.peer_id().to_string(),
+            state: chain
+                .state()
+                .commitment()
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            time: chain.tip_time(),
         }
+    }
+
+    pub async fn block(&self, id: HashPair) -> Option<(u64, HashPair, u64)> {
+        let chain = self.chain.lock().await;
+        let bytes = chain.block_bytes(id)?;
+        let header = aegis_chain::header_view(&bytes)?;
+        Some((header.0, header.1, header.2))
+    }
+
+    pub async fn account(&self, id: HashPair) -> Option<(u128, u64)> {
+        let chain = self.chain.lock().await;
+        let account = chain.state().account(id).ok()?;
+        Some((account.balance().atomic(), account.nonce()))
     }
 
     pub async fn submit_tx(&self, bytes: &[u8]) -> Result<HashPair, Reject> {
@@ -360,20 +468,60 @@ impl Hub {
     }
 
     pub async fn mine_once(&self) -> Result<String, NetError> {
-        let text = {
+        self.mine_with(MineRequest::default()).await
+    }
+
+    pub async fn mine_with(&self, request: MineRequest) -> Result<String, NetError> {
+        let (text, restored) = {
             let mut chain = self.chain.lock().await;
             let mut pool = self.pool.lock().await;
             let _ = pool.reload(&self.home, chain.state());
-            let txs = pool.select(chain.state());
+            let parent = request.parent.unwrap_or_else(|| chain.tip_id());
+            if parent != chain.genesis_id() && chain.block_bytes(parent).is_none() {
+                return Err(NetError::Msg("unknown parent"));
+            }
+            let timestamp = match request.timestamp {
+                Some(timestamp) => timestamp,
+                None => chain.scheduled_time(parent)?,
+            };
+            let txs = if parent == chain.tip_id() {
+                pool.select(chain.state())
+            } else {
+                Vec::new()
+            };
             let sink = chain.state().fee_sink();
-            let outcome = chain.mine(txs.clone(), sink)?;
+            let before = chain.canonical_ids().to_vec();
+            let outcome =
+                chain.mine_on(parent, timestamp, sink, txs.clone(), request.nonce_start)?;
             pool.remove(&txs);
-            pool.revalidate(chain.state());
+            let restored = reconcile_pool(&mut pool, &chain, &before);
             let _ = pool.store(&self.home);
-            format!("mined {} {}\n", outcome.height, outcome.id)
+            (
+                format!("mined {} {}\n", outcome.height, outcome.id),
+                restored,
+            )
         };
+        if !restored.is_empty() {
+            gossip(self, Message::TxInv(restored), None).await;
+        }
         announce(self).await;
         Ok(text)
+    }
+
+    /// Restrict live peers to `peers`. `None` clears the restriction.
+    ///
+    /// This drops sockets. It does not skip block validation, and mining still runs.
+    pub async fn set_partition(&self, peers: Option<Vec<HashPair>>) {
+        let allow = peers.map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
+        {
+            let mut current = self.allow.lock().await;
+            *current = allow.clone();
+            let mut table = self.peers.lock().await;
+            if let Some(allow) = &allow {
+                table.connected.retain(|id, _| allow.contains(id));
+            }
+        }
+        self.dial_notify.notify_one();
     }
 
     pub async fn set_paused(&self, paused: bool) {
@@ -509,6 +657,10 @@ async fn dial_ready(hub: Arc<Hub>) {
         if *hub.pause_rx.borrow() {
             return;
         }
+        let allowed = peer_allowed(&hub.allow.lock().await.clone(), seed.peer_id);
+        if !allowed {
+            continue;
+        }
         if !admit_socket(&hub, SocketAddr::from(([0, 0, 0, 0], seed.port)), true).await {
             return;
         }
@@ -583,12 +735,12 @@ async fn handshake_server(
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let tls = timeout(Duration::from_secs(10), acceptor.accept(stream))
         .await
-        .map_err(|_| NetError::Msg("handshake timeout"))?
+        .map_err(|_| {
+            note_fault(&hub, FrameFault::Disconnect);
+            NetError::Msg("handshake timeout")
+        })?
         .map_err(|err| {
-            hub.stats
-                .try_lock()
-                .map(|mut stats| stats.bad_frames += 1)
-                .ok();
+            note_fault(&hub, classify_io(&err));
             NetError::Tls(err.to_string())
         })?;
     let binding = channel_binding(tls.get_ref().1, hub.identity.cert_der())?;
@@ -662,15 +814,13 @@ where
     write_message(&mut stream, &hello).await?;
     let frame = match read_frame(&mut stream).await {
         Ok(frame) => frame,
-        Err(_) => {
-            let mut stats = hub.stats.lock().await;
-            stats.bad_frames += 1;
+        Err(err) => {
+            note_fault(&hub, classify_io(&err));
             return Err(NetError::Msg("peer frame"));
         }
     };
     if frame.len() > MAX_FRAME {
-        let mut stats = hub.stats.lock().await;
-        stats.bad_frames += 1;
+        note_fault(&hub, FrameFault::Violation);
         return Err(NetError::Msg("peer frame"));
     }
     let Message::Hello(their) = decode(&frame).map_err(|_| NetError::Msg("hello"))? else {
@@ -689,6 +839,10 @@ where
     }
     let (out_tx, mut out_rx) = mpsc::channel(64);
     {
+        let allow = hub.allow.lock().await;
+        if !peer_allowed(&allow, peer_id) {
+            return Ok(());
+        }
         let mut peers = hub.peers.lock().await;
         if peers.connected.contains_key(&peer_id) {
             return Ok(());
@@ -713,7 +867,7 @@ where
     };
     let mut local = consider_sync(&hub, &mut fetch, their.height, their.work, their.tip).await;
     let (read, mut write) = tokio::io::split(stream);
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>, ()>>(8);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>, FrameFault>>(8);
     let reader = tokio::spawn(async move {
         let mut read = read;
         loop {
@@ -723,8 +877,8 @@ where
                         break;
                     }
                 }
-                Err(_) => {
-                    let _ = frame_tx.send(Err(())).await;
+                Err(err) => {
+                    let _ = frame_tx.send(Err(classify_io(&err))).await;
                     break;
                 }
             }
@@ -733,6 +887,8 @@ where
     let mut pause = hub.pause_rx.clone();
     let mut shutdown = hub.shutdown.clone();
     let mut last_rx = Instant::now();
+    let mut frame_window = Instant::now();
+    let mut frame_count = 0u32;
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     let result = loop {
         if let Some(since) = fetch.waiting {
@@ -753,11 +909,24 @@ where
         tokio::select! {
             incoming = frame_rx.recv() => {
                 let Some(incoming) = incoming else { break Ok(()) };
-                let Ok(frame) = incoming else {
-                    let mut stats = hub.stats.lock().await;
-                    stats.bad_frames += 1;
-                    break Err(NetError::Msg("peer frame"));
+                let frame = match incoming {
+                    Ok(frame) => frame,
+                    Err(fault) => {
+                        // Pause and partition close this side without counting.
+                        // The remote reader counts a disconnect. An illegal length is a violation.
+                        note_fault(&hub, fault);
+                        break Err(NetError::Msg("peer frame"));
+                    }
                 };
+                if frame_window.elapsed() >= Duration::from_secs(1) {
+                    frame_window = Instant::now();
+                    frame_count = 0;
+                }
+                frame_count = frame_count.saturating_add(1);
+                if frame_count > MAX_FRAMES_PER_SEC {
+                    note_fault(&hub, FrameFault::Violation);
+                    break Err(NetError::Msg("peer rate"));
+                }
                 last_rx = Instant::now();
                 match decode(&frame) {
                     Ok(message) => {
@@ -771,6 +940,7 @@ where
                         }
                     }
                     Err(_) => {
+                        note_fault(&hub, FrameFault::Violation);
                         if penalize(&hub, peer_id, 20).await {
                             break Err(NetError::Msg("peer banned"));
                         }
@@ -859,11 +1029,12 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
             let outcome = {
                 let mut chain = hub.chain.lock().await;
                 let mut pool = hub.pool.lock().await;
+                let before = chain.canonical_ids().to_vec();
                 match chain.ingest(bytes, Some(unix_now())) {
                     Ok(outcome) => {
-                        pool.revalidate(chain.state());
+                        let restored = reconcile_pool(&mut pool, &chain, &before);
                         let _ = pool.store(&hub.home);
-                        Some(outcome)
+                        Some((outcome, restored))
                     }
                     Err(ChainError::Future) => None,
                     Err(ChainError::Consensus("duplicate block")) => None,
@@ -882,9 +1053,12 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
             } else if outcome.is_some() {
                 let _ = hub.peers.lock().await.scores.entry(peer_id).or_insert(0);
                 fetch.rounds = 0;
-                if let Some(outcome) = outcome {
+                if let Some((outcome, restored)) = outcome {
                     fetch.queued.retain(|id| *id != outcome.id);
                     handled.announce = outcome.became_canonical;
+                    if !restored.is_empty() {
+                        gossip(hub, Message::TxInv(restored), Some(peer_id)).await;
+                    }
                 }
                 if fetch.queued.is_empty() {
                     let peers = hub.peers.lock().await;
@@ -1020,7 +1194,7 @@ fn next_blocks(fetch: &mut Fetch) -> Option<Message> {
 async fn consider_sync(
     hub: &Hub,
     fetch: &mut Fetch,
-    _height: u64,
+    peer_height: u64,
     work: [u8; 64],
     tip: HashPair,
 ) -> Vec<Message> {
@@ -1035,8 +1209,15 @@ async fn consider_sync(
         return Vec::new();
     }
     fetch.rounds += 1;
+    // A peer at the same height, or a shorter heavier chain, is not an extension
+    // of our tip. Ask for a window that can include the fork, not only height+1.
+    let from_height = if peer_height <= chain.height() {
+        peer_height.saturating_sub(63).max(1)
+    } else {
+        chain.height().saturating_add(1).max(1)
+    };
     vec![Message::GetHeaders {
-        from_height: chain.height().saturating_add(1).max(1),
+        from_height,
         max: 64,
     }]
 }
@@ -1172,6 +1353,61 @@ impl Drop for HandshakeSlot<'_> {
     }
 }
 
+fn note_fault(hub: &Hub, fault: FrameFault) {
+    let Ok(mut stats) = hub.stats.try_lock() else {
+        return;
+    };
+    match fault {
+        FrameFault::Disconnect => stats.peer_disconnects = stats.peer_disconnects.saturating_add(1),
+        FrameFault::Violation => {
+            stats.protocol_violations = stats.protocol_violations.saturating_add(1);
+        }
+    }
+}
+
+fn peer_allowed(allow: &Option<BTreeSet<HashPair>>, id: HashPair) -> bool {
+    allow.as_ref().is_none_or(|set| set.contains(&id))
+}
+
+/// Put transactions from blocks that left the canonical chain back into the pool.
+/// Admission still runs `apply`. A conflicting nonce is rejected.
+fn reconcile_pool(pool: &mut Mempool, chain: &Chain, before: &[HashPair]) -> Vec<HashPair> {
+    let canonical: BTreeSet<HashPair> = chain.canonical_ids().iter().copied().collect();
+    for id in before {
+        if canonical.contains(id) {
+            continue;
+        }
+        let Some(transactions) = chain.user_transactions(*id) else {
+            continue;
+        };
+        for tx in transactions {
+            let _ = pool.admit(chain.state(), &tx);
+        }
+    }
+    pool.revalidate(chain.state());
+    let mut restored = Vec::new();
+    for id in before {
+        if canonical.contains(id) {
+            continue;
+        }
+        let Some(transactions) = chain.user_transactions(*id) else {
+            continue;
+        };
+        for tx in transactions {
+            if let Ok(id) = commit_witness(&tx) {
+                if pool.contains(id) {
+                    restored.push(id);
+                }
+            }
+        }
+    }
+    restored
+}
+
+fn commit_witness(bytes: &[u8]) -> Result<HashPair, ()> {
+    aegis_crypto::commit(aegis_primitives::domain::WITNESS, bytes).map_err(|_| ())
+}
+
 fn load_seeds(home: &Path) -> Result<Vec<Seed>, NetError> {
     let path = home.join("seeds.txt");
     if !path.exists() {
@@ -1247,4 +1483,17 @@ pub async fn hello_with_binding(hub: &Hub, exporter: &[u8]) -> Result<Message, N
         peer_sig: signature,
         listen_port: hub.listen_port.load(AtomicOrdering::Relaxed) as u16,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_rpc_must_stay_on_loopback() {
+        let err = check_admin_bind("0.0.0.0:9733".parse().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("loopback"));
+        assert!(check_admin_bind("127.0.0.1:9733".parse().unwrap()).is_ok());
+        assert!(check_admin_bind("[::1]:9733".parse().unwrap()).is_ok());
+    }
 }

@@ -557,7 +557,7 @@ pub fn seal_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aegis_primitives::{AlgorithmId, DEVNET_NETWORK_ID};
+    use aegis_primitives::{AlgorithmId, DEVNET_NETWORK_ID, TESTNET_NETWORK_ID};
     use aegis_state::{FeeSchedule, DEVNET_TIMELOCK};
 
     fn policy(role: Role, mark: u8) -> Policy {
@@ -584,6 +584,24 @@ mod tests {
             DEVNET_NETWORK_ID,
             DEVNET_TIMELOCK,
             fees,
+            id,
+            HashPair::from_bytes([4u8; 96]),
+            vec![account],
+        )
+        .unwrap();
+        (state, id)
+    }
+
+    fn state_on(network: aegis_primitives::NetworkId, balance: u128) -> (LedgerState, HashPair) {
+        let spend = policy(Role::Spend, 0x11);
+        let recovery = policy(Role::Recovery, 0x31);
+        let salt = [8u8; 32];
+        let id = derive_account_id(&network, &salt, &spend, &recovery).unwrap();
+        let account = Account::genesis(id, Amount::new(balance), spend, recovery).unwrap();
+        let state = LedgerState::from_accounts(
+            network,
+            DEVNET_TIMELOCK,
+            FeeSchedule::ZERO,
             id,
             HashPair::from_bytes([4u8; 96]),
             vec![account],
@@ -641,6 +659,37 @@ mod tests {
             over.unwrap_err(),
             LedgerError::UnknownAccount | LedgerError::Balance
         ));
+    }
+
+    #[test]
+    fn a_devnet_transaction_cannot_apply_on_the_testnet() {
+        let (mut state, id) = state_with(1_000, FeeSchedule::ZERO);
+        let spend_b = policy(Role::Spend, 0x21);
+        let recovery_b = policy(Role::Recovery, 0x22);
+        let salt = [2u8; 32];
+        let id_b = derive_account_id(&DEVNET_NETWORK_ID, &salt, &spend_b, &recovery_b).unwrap();
+        state
+            .effect_create(
+                id,
+                Account::genesis(id_b, Amount::ZERO, spend_b, recovery_b).unwrap(),
+                Amount::new(10),
+                0,
+            )
+            .unwrap();
+        let prepared = prepare(
+            &state,
+            Draft::Transfer {
+                from: id,
+                to: id_b,
+                amount: Amount::new(1),
+                expiry_height: 10,
+            },
+        )
+        .unwrap();
+        let bytes = seal_prepared(&prepared, Vec::new()).unwrap();
+        assert_ne!(apply(&state, &bytes).unwrap_err(), LedgerError::Network);
+        let (testnet, _) = state_on(TESTNET_NETWORK_ID, 1_000);
+        assert_eq!(apply(&testnet, &bytes).unwrap_err(), LedgerError::Network);
     }
 
     #[test]

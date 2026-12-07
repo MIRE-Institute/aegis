@@ -4,7 +4,7 @@ Aegis is an early, local implementation of a Layer 1 ledger whose spend and reco
 
 This tree is a local devnet ledger: canonical encoding, the algorithm registry, accounts, transfers, policy rotation, recovery, an encrypted vault, a sorted Merkle tree, blocks, proof of work, and a peer process. It is not a public network. It does not issue anything of value. Devnet balances are test units. The devnet proof-of-work target is the maximum, which is not hashpower security and not finality.
 
-`aegis net run` syncs pinned peers over TLS 1.3 with X25519MLKEM768 and ML-DSA-65. A public testnet and any mainnet are not implemented. See `docs/adr/` for the choices and the blockers.
+`aegis net run` syncs pinned peers over TLS 1.3 with X25519MLKEM768 and ML-DSA-65. A private testnet genesis and install procedure are in `docs/TESTNET_DEPLOYMENT.md`. That procedure has not been run across separate physical networks from this tree. A public network and any mainnet are not implemented. See `docs/adr/` for the choices and the blockers.
 
 ## Assumptions that are not proofs
 

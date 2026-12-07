@@ -31,3 +31,5 @@ Recovery finalization is checked against the height the command sees. After init
 Vault names are `[A-Za-z0-9_-]{1,64}`. Files live in `<home>/vaults`. Passphrases are read from a file so they are not process arguments. A trailing newline is stripped.
 
 `aegis net id` writes a transport identity under the home directory. That key is not an account vault. `aegis net bootstrap --from <existing>` copies genesis and the height-0 snapshot into a new home. `aegis net run` listens for pinned peers and serves loopback RPC. Pins are `seeds.txt` plus `pins/<peer-id>.cert`. The devnet target note still applies. Details are in `docs/adr/0013-devnet-transport.md` and `deploy/devnet/README.md`.
+
+`POST /admin/mine` accepts an empty body, or lines `nonce <u64>`, `timestamp <u64>`, and `parent <block id>`. The block still passes `Chain::ingest`. `POST /admin/partition` takes one allowed peer id per line. An empty body allows every pin again. `GET /account/<id>` and `GET /block/<id>` are public reads.

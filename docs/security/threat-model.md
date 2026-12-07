@@ -23,7 +23,7 @@ The abstract model in `aegis-testkit` also checks the unpublished 2-of-3 predica
 
 Keys for different families are generated with separate CSPRNG draws and stored in separate vault files. They are not derived from one mnemonic. Reusing a passphrase across vaults is still a correlation. Vault encryption is Argon2id plus XChaCha20-Poly1305 with the devnet KDF floor. That floor is not a mainnet parameter.
 
-Private keys are not accepted on the RPC. Loopback is the default bind. Admin routes require the token in `rpc.token`. Debug formatting of key types omits the secret. The transport seed in `peer.seed` is a peer identity, not an account vault.
+Private keys are not accepted on the RPC. The public RPC bind is loopback unless `--rpc-public` is set. Admin routes and `/metrics` are served only on a loopback socket. A public RPC socket does not mount them. Admin routes still require the token in `rpc.token`. Debug formatting of key types omits the secret. The transport seed in `peer.seed` is a peer identity, not an account vault. The binary does not read `AEGIS_ACCEPT_ALL`.
 
 ## Verification boundary
 
