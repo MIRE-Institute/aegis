@@ -20,6 +20,8 @@ Development test evidence and its limitations are recorded in
 and generated node credentials are private local files excluded from tracking.
 Reviewed public reports and the publication workflow are in
 [`docs/research/`](docs/research/README.md).
+Current engineering priorities and acceptance criteria are in the
+[`roadmap`](docs/ROADMAP.md).
 
 ```sh
 cargo fmt --all -- --check

@@ -43,8 +43,8 @@ pub enum SessionFault {
 
 /// Why an authenticated frame was rejected.
 ///
-/// Sync responses this process asked for are not one of these. A frame-rate
-/// hit is gossip or transactions, not a block body served for an open request.
+/// Sync responses this process asked for do not consume the gossip frame-rate
+/// budget. Serving requests and outbound bytes have separate pacing budgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViolationReason {
     /// Unsolicited gossip or transactions exceeded the per-second cap.

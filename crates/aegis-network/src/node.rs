@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::{sleep, timeout};
 
+use crate::budget::ServingBudget;
 use crate::frame::{
     classify_read, read_frame, write_frame, SessionFault, ViolationReason, MAX_FRAME,
 };
@@ -893,7 +894,7 @@ where
         return Ok(());
     }
     let hello = hello_with_binding(&hub, &binding.exporter_ours).await?;
-    write_message(&mut stream, &hello).await?;
+    write_message(&mut stream, &hello, None).await?;
     let frame = match read_frame(&mut stream).await {
         Ok(frame) => frame,
         Err(err) => {
@@ -996,6 +997,7 @@ where
     let mut last_rx = Instant::now();
     let mut frame_window = Instant::now();
     let mut frame_count = 0u32;
+    let mut serving = ServingBudget::new();
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     let result = loop {
         if let Some(since) = fetch.waiting {
@@ -1009,7 +1011,7 @@ where
         let mut write_failed = None;
         for message in local.drain(..) {
             note_request(&mut fetch, &message);
-            if let Err(err) = write_message(&mut write, &message).await {
+            if let Err(err) = write_message(&mut write, &message, Some(&mut serving)).await {
                 write_failed = Some(err);
                 break;
             }
@@ -1050,6 +1052,12 @@ where
                     note_fault(&hub, SessionFault::PeerViolation(reason));
                     break Err(NetError::Msg("peer frame rejected"));
                 }
+                // All request types share one budget; changing request type
+                // cannot bypass pacing. The reader's bounded channel applies
+                // backpressure while this session waits for credit.
+                if let Err(err) = serving.request(&message).await {
+                    break Err(err);
+                }
                 let handled = on_message(&hub, peer_id, &mut fetch, message).await;
                 if handled.ban {
                     break Err(NetError::Msg("peer banned"));
@@ -1067,7 +1075,7 @@ where
                 // without a process restart.
                 let Some(message) = outgoing else { break Ok(()) };
                 note_request(&mut fetch, &message);
-                if let Err(err) = write_message(&mut write, &message).await {
+                if let Err(err) = write_message(&mut write, &message, Some(&mut serving)).await {
                     note_fault(&hub, write_fault(&err));
                     break Err(NetError::Msg("write"));
                 }
@@ -1079,7 +1087,7 @@ where
                 }
                 let ping_message = Message::Ping(ping_nonce());
                 note_request(&mut fetch, &ping_message);
-                let _ = write_message(&mut write, &ping_message).await;
+                let _ = write_message(&mut write, &ping_message, Some(&mut serving)).await;
             }
             result = pause.changed() => {
                 if result.is_err() || *pause.borrow() {
@@ -1460,8 +1468,12 @@ async fn gossip(hub: &Hub, message: Message, except: Option<HashPair>) {
 async fn write_message<W: AsyncWrite + Unpin>(
     write: &mut W,
     message: &Message,
+    budget: Option<&mut ServingBudget>,
 ) -> Result<(), NetError> {
     let bytes = encode(message).map_err(|_| NetError::Msg("encode"))?;
+    if let Some(budget) = budget {
+        budget.frame(bytes.len()).await?;
+    }
     timeout(Duration::from_secs(10), write_frame(write, &bytes))
         .await
         .map_err(|_| NetError::Msg("write timeout"))?
@@ -1540,8 +1552,8 @@ fn note_request(fetch: &mut Fetch, message: &Message) {
     }
 }
 
-/// Solicited sync bodies are free. Header, block, and ping requests are the
-/// sync plane and are bounded by the batch sizes, not by the gossip cap.
+/// Solicited sync bodies do not consume the gossip budget. Serving requests
+/// are paced separately by `ServingBudget`, as are all outbound session bytes.
 /// Tips, transactions, and peer lists consume the per-second budget.
 fn charge_frame(
     fetch: &mut Fetch,
@@ -1783,6 +1795,28 @@ pub async fn hello_with_binding(hub: &Hub, exporter: &[u8]) -> Result<Message, N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn session_writes_pace_bytes_without_changing_frames() {
+        let (mut write, mut read) = tokio::io::duplex(8192);
+        let message = Message::Block(vec![0x5a; aegis_primitives::MAX_BLOCK_BYTES]);
+        let expected = encode(&message).unwrap();
+        let reader = tokio::spawn(async move {
+            for _ in 0..3 {
+                assert_eq!(read_frame(&mut read).await.unwrap(), expected);
+            }
+        });
+        let mut serving = ServingBudget::new();
+        let start = tokio::time::Instant::now();
+        for _ in 0..3 {
+            write_message(&mut write, &message, Some(&mut serving))
+                .await
+                .unwrap();
+        }
+        reader.await.unwrap();
+        // A one-frame burst cannot send three maximum bodies immediately.
+        assert!(start.elapsed() >= Duration::from_millis(480));
+    }
 
     #[tokio::test]
     async fn unanswered_headers_expire_despite_live_pongs() {
