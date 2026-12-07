@@ -61,9 +61,35 @@ preliminary observations, not sustained throughput measurements. The ARM64
 benchmark binary was recorded at `4397b35`; the original Windows record did not
 establish an equally precise benchmark commit. No consensus algorithm was changed.
 
+## Peer-serving budgets: 2026-12-07
+
+Implementation commit: `f0e8731`, based on `91273af`. On Windows x86-64 MSVC,
+rustc 1.100.1, the complete release workspace suite exited 0 with **74 passed,
+zero failed and zero ignored**:
+
+```sh
+cargo test --release --workspace --offline --no-fail-fast
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --offline -- -D warnings
+```
+
+Formatting and strict Clippy passed. Three new deterministic tests cover shared
+request credits across message types, sustained/idle byte budgets, and paced
+framed I/O with unchanged payloads. The full suite also passed the 2,000-block
+genesis synchronization test without peer violations, automatic partition
+reconnection, five-process sync/reorg/restart, and real-signature recovery.
+The wallet crate still has zero unit tests.
+
+The new serving limits pace valid requests instead of recording false protocol
+violations. See [ADR 0014](adr/0014-peer-serving-budgets.md) for rates, burst
+capacities and scope. These are per-session controls. No authenticated adversarial
+TLS throughput campaign, aggregate-node stress measurement, Linux rerun or live
+node deployment was performed for this milestone. Virtual-clock tests establish
+scheduling behavior, not measured network throughput.
+
 ## Remaining work
 
-Pending-handshake fairness, bounded sync-request serving, broader recovery
+Pending-handshake fairness, aggregate and reconnect resource budgets, broader recovery
 authorization fault coverage, Linux and physical-network revalidation, sustained
 signed workloads and power-loss durability remain open. The active protocol uses
 two required signature families with no single-family fallback. Family
