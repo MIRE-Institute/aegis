@@ -1,10 +1,24 @@
 //! Crash-safe local files.
 //!
-//! A commit writes a temporary file, syncs it, and renames it into place.
+//! A commit writes a temporary file, flushes that file, and renames it into place.
 //! Load prefers `state.bin`, then a leftover temporary file, then `state.bin.bak`.
 //! If none of those decode, the node stops. This detects torn writes. The tip
 //! file is the commit point: a heavier block file is not adopted on open.
 //! The easy devnet target does not authenticate the disk.
+//!
+//! # Durability
+//!
+//! [`durability_guarantee`] is the contract. A failed flush is an error. On
+//! Windows, `FlushFileBuffers` of a directory handle is not a supported
+//! persistence operation: `ERROR_INVALID_FUNCTION` (1) and `ERROR_ACCESS_DENIED`
+//! (5) are not reported as a successful directory sync.
+//!
+//! Tests that rewrite, delete, or stop after a commit phase simulate a crash
+//! image. The process-kill test stops a child with `TerminateProcess` after a
+//! phase has returned. Neither kind of test cuts power, and neither proves that
+//! a drive write cache honored the flush. The only persistence claim a passing
+//! test makes is that the operating-system call returned success, or that
+//! recovery chose the file the crash image left behind.
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +60,50 @@ pub enum StoreError {
     State(#[from] StateError),
     #[error("no recoverable state; refusing to continue")]
     Unrecoverable,
+    #[error("directory flush is not a supported persistence operation on this platform")]
+    DirectoryFlushUnsupported,
+}
+
+/// Platform persistence contract. `power_loss_proven_by_tests` is false on
+/// every platform: userspace tests do not cut power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DurabilityGuarantee {
+    pub payload_sync: &'static str,
+    pub directory_sync: &'static str,
+    pub rename: &'static str,
+    pub power_loss_proven_by_tests: bool,
+}
+
+pub fn durability_guarantee() -> DurabilityGuarantee {
+    #[cfg(windows)]
+    {
+        DurabilityGuarantee {
+            payload_sync: "CreateFile with FILE_FLAG_WRITE_THROUGH, then FlushFileBuffers on that file, before the name is published. A failed flush aborts the commit.",
+            directory_sync: "Not used. FlushFileBuffers on a directory handle is unsupported. Errors 1 and 5 are not treated as a durable directory entry.",
+            rename: "std::fs::rename in the same directory. The Rust standard library does not pass MOVEFILE_WRITE_THROUGH, and this crate does not add unsafe FFI to do so. open() recovers a flushed temporary file if the new name is missing.",
+            power_loss_proven_by_tests: false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        DurabilityGuarantee {
+            payload_sync: "File::sync_all on the temporary file before rename. A failed flush aborts the commit.",
+            directory_sync: "sync_all on the parent directory after the temporary file is flushed and again after rename. A failed directory sync aborts the commit.",
+            rename: "rename(2) in the same directory, then a parent-directory sync.",
+            power_loss_proven_by_tests: false,
+        }
+    }
+}
+
+/// Where a simulated crash stops. `Published` is a finished commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitPhase {
+    /// Payload bytes were flushed. The previous `state.bin` is still the name in place.
+    AfterPayloadSync,
+    /// The previous `state.bin` has been renamed to `state.bin.bak`. The new bytes are still `state.bin.tmp`.
+    AfterBackupRename,
+    /// The new bytes have the `state.bin` name.
+    Published,
 }
 
 pub struct Store {
@@ -89,21 +147,39 @@ impl Store {
     }
 
     pub fn commit_tip(&self, state: &LedgerState, tip: &Tip) -> Result<(), StoreError> {
+        self.commit_through(state, tip, CommitPhase::Published)
+    }
+
+    /// Runs the commit until `stop`. [`CommitPhase::Published`] is a normal commit.
+    /// Earlier phases leave a crash image for recovery tests and for the process-kill test.
+    pub(crate) fn commit_through(
+        &self,
+        state: &LedgerState,
+        tip: &Tip,
+        stop: CommitPhase,
+    ) -> Result<(), StoreError> {
         let bytes = encode_committed(state, tip)?;
         let tmp = self.dir.join(TMP_FILE);
         let primary = self.dir.join(STATE_FILE);
         let bak = self.dir.join(BAK_FILE);
-        {
-            let mut file = File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+        write_payload(&tmp, &bytes)?;
+        // Unix persists the temporary name before the commit can stop.
+        // Windows has no supported directory flush; the payload flush above is the barrier.
+        #[cfg(unix)]
+        sync_directory(&self.dir)?;
+        if stop == CommitPhase::AfterPayloadSync {
+            return Ok(());
         }
-        sync_dir(&self.dir)?;
         if primary.exists() {
             fs::rename(&primary, &bak)?;
         }
+        if stop == CommitPhase::AfterBackupRename {
+            return Ok(());
+        }
         fs::rename(&tmp, &primary)?;
-        sync_dir(&self.dir)?;
+        sync_published(&primary)?;
+        #[cfg(unix)]
+        sync_directory(&self.dir)?;
         Ok(())
     }
 
@@ -197,25 +273,75 @@ fn decode_committed(bytes: &[u8]) -> Result<(LedgerState, Tip), StoreError> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let tmp = path.with_extension("tmp");
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
+    write_payload(&tmp, bytes)?;
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
+        if !parent.as_os_str().is_empty() {
+            sync_directory(parent)?;
+        }
     }
     fs::rename(&tmp, path)?;
+    sync_published(path)?;
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
+        if !parent.as_os_str().is_empty() {
+            sync_directory(parent)?;
+        }
     }
     Ok(())
 }
 
-fn sync_dir(path: &Path) -> Result<(), StoreError> {
-    let dir = File::open(path)?;
-    dir.sync_all()?;
+fn write_payload(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let mut file = create_payload(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
     Ok(())
+}
+
+fn sync_published(path: &Path) -> Result<(), StoreError> {
+    // A read-only handle cannot flush on Windows: FlushFileBuffers returns
+    // ERROR_ACCESS_DENIED (5). Open for write, without truncating.
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Parent-directory sync.
+///
+/// Unix: `sync_all` on the directory. Failure is an error.
+/// Windows: [`StoreError::DirectoryFlushUnsupported`]. This is not success.
+pub fn sync_directory(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(path)?;
+        dir.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(StoreError::DirectoryFlushUnsupported)
+    }
+}
+
+#[cfg(windows)]
+fn create_payload(path: &Path) -> Result<File, StoreError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_WRITE_THROUGH. Writes are requested to bypass the system cache.
+    // FlushFileBuffers still runs in `write_payload`. A failure here is an error.
+    const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(FILE_FLAG_WRITE_THROUGH)
+        .open(path)?;
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn create_payload(path: &Path) -> Result<File, StoreError> {
+    Ok(File::create(path)?)
 }
 
 #[cfg(test)]
@@ -288,5 +414,117 @@ mod tests {
         fs::write(dir.join(BAK_FILE), [8u8, 8]).unwrap();
         assert!(matches!(Store::open(&dir), Err(StoreError::Unrecoverable)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_flush_is_not_treated_as_success_when_unsupported() {
+        let guarantee = durability_guarantee();
+        assert!(!guarantee.power_loss_proven_by_tests);
+        let dir = scratch();
+        #[cfg(windows)]
+        {
+            assert!(matches!(
+                sync_directory(&dir),
+                Err(StoreError::DirectoryFlushUnsupported)
+            ));
+            assert!(guarantee.directory_sync.contains("unsupported"));
+            assert!(guarantee.payload_sync.contains("FILE_FLAG_WRITE_THROUGH"));
+        }
+        #[cfg(unix)]
+        {
+            sync_directory(&dir).expect("posix directory sync");
+            assert!(guarantee.directory_sync.contains("sync_all"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simulated_crash_images_recover_tmp_or_backup_and_skip_bad_magic() {
+        // Simulated: files are rewritten in-process. This does not kill the process
+        // and does not prove a flush reached stable storage.
+        let dir = scratch();
+        let state = fixture();
+        let store = Store::create(&dir, b"genesis-bytes", &state).unwrap();
+        let mut later = state.clone();
+        later.advance_for_block().unwrap();
+
+        store
+            .commit_through(&later, &Tip::genesis(), CommitPhase::AfterPayloadSync)
+            .unwrap();
+        let (_store, _, loaded, _) = Store::open(&dir).unwrap();
+        assert_eq!(loaded.height(), 0);
+
+        store
+            .commit_through(&later, &Tip::genesis(), CommitPhase::AfterBackupRename)
+            .unwrap();
+        let (_store, _, loaded, _) = Store::open(&dir).unwrap();
+        assert_eq!(loaded.height(), 1);
+
+        store.commit(&later).unwrap();
+        let mut torn = fs::read(dir.join(STATE_FILE)).unwrap();
+        torn[..12].fill(0);
+        fs::write(dir.join(STATE_FILE), &torn).unwrap();
+        let (_store, _, loaded, _) = Store::open(&dir).unwrap();
+        assert_eq!(loaded.height(), 0);
+
+        fs::remove_file(dir.join(STATE_FILE)).unwrap();
+        let (_store, _, loaded, _) = Store::open(&dir).unwrap();
+        assert_eq!(loaded.height(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abrupt_termination_after_a_flushed_payload_keeps_the_previous_commit() {
+        // Genuine process death: the child is stopped with TerminateProcess / kill
+        // after the payload flush returned. It is not a power cut. The assertion
+        // is about the crash image, not about a drive cache.
+        if std::env::var("AEGIS_STORE_CRASH").is_ok() {
+            crash_child();
+        }
+        let dir = scratch();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::abrupt_termination_after_a_flushed_payload_keeps_the_previous_commit")
+            .arg("--exact")
+            .env("AEGIS_STORE_CRASH", "payload")
+            .env("AEGIS_STORE_DIR", &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = dir.join("ready");
+        let deadline = SystemTime::now() + std::time::Duration::from_secs(60);
+        while !ready.exists() {
+            match child.try_wait() {
+                Ok(Some(status)) => panic!("child exited before the crash point: {status}"),
+                Ok(None) => {}
+                Err(err) => panic!("child wait: {err}"),
+            }
+            if SystemTime::now() > deadline {
+                let _ = child.kill();
+                panic!("child did not reach the crash point");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.kill().unwrap();
+        let _ = child.wait();
+        let (_store, _genesis, loaded, _) = Store::open(&dir).unwrap();
+        assert_eq!(loaded.height(), 0);
+        assert!(dir.join(TMP_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn crash_child() -> ! {
+        let dir = PathBuf::from(std::env::var("AEGIS_STORE_DIR").expect("dir"));
+        fs::create_dir_all(&dir).unwrap();
+        let state = fixture();
+        let store = Store::create(&dir, b"genesis-bytes", &state).unwrap();
+        let mut later = state;
+        later.advance_for_block().unwrap();
+        store
+            .commit_through(&later, &Tip::genesis(), CommitPhase::AfterPayloadSync)
+            .unwrap();
+        fs::write(dir.join("ready"), b"1").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::process::exit(2);
     }
 }

@@ -21,3 +21,12 @@ getrandom.workspace = true
 [dev-dependencies]
 ml-dsa.workspace = true
 slh-dsa.workspace = true
+
+[features]
+# Comparison harness only. Does not change AlgoStatus in the protocol registry.
+param-bench = ["fips205/slh-dsa-shake-192f", "fips205/slh-dsa-sha2-192s"]
+
+[[bin]]
+name = "param-bench"
+path = "src/bin/param_bench.rs"
+required-features = ["param-bench"]

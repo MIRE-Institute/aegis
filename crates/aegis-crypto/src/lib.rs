@@ -62,6 +62,15 @@ pub fn verify(
     }
 }
 
+/// True only while this crate is compiled as its own unit-test harness.
+///
+/// The library that production binaries and integration tests link does not
+/// set `cfg(test)`. No environment variable turns the test fault helper on.
+/// [`verify`] does not read one.
+pub fn fault_injection_compiled_in() -> bool {
+    cfg!(test)
+}
+
 pub fn fill_random(buf: &mut [u8]) -> Result<(), CryptoError> {
     getrandom::getrandom(buf).map_err(|_| CryptoError::Rng)
 }
@@ -124,5 +133,110 @@ mod tests {
         assert_eq!(err.unwrap_err(), CryptoError::BadSignature);
         std::env::remove_var("AEGIS_ACCEPT_ALL");
         let _ = SIGNING_CONTEXT;
+    }
+
+    #[test]
+    fn one_forced_family_does_not_authorize_the_other() {
+        let key = MlDsaKey::generate().unwrap();
+        let message = b"fault-intent";
+        let good = key.sign(message).unwrap();
+        let mut bad = good.clone();
+        bad[0] ^= 0xff;
+
+        let lattice = fault::verify_under_fault(
+            AlgorithmId::ML_DSA_65,
+            key.public_key(),
+            message,
+            &bad,
+            fault::FamilyFault::Hash,
+        );
+        assert_eq!(lattice.unwrap_err(), CryptoError::BadSignature);
+
+        // Wrong length returns before SLH-DSA verification. This stays fast.
+        let hash = fault::verify_under_fault(
+            AlgorithmId::SLH_DSA_SHAKE_192S,
+            &[0u8; 48],
+            message,
+            &[0u8; 8],
+            fault::FamilyFault::Lattice,
+        );
+        assert_eq!(hash.unwrap_err(), CryptoError::Length);
+
+        let forged = fault::verify_under_fault(
+            AlgorithmId::ML_DSA_65,
+            key.public_key(),
+            message,
+            &bad,
+            fault::FamilyFault::Both,
+        );
+        assert!(forged.is_ok());
+        assert_eq!(
+            verify(AlgorithmId::ML_DSA_65, key.public_key(), message, &bad).unwrap_err(),
+            CryptoError::BadSignature
+        );
+        let unforced = fault::verify_under_fault(
+            AlgorithmId::ML_DSA_65,
+            key.public_key(),
+            message,
+            &bad,
+            fault::FamilyFault::None,
+        );
+        assert_eq!(unforced.unwrap_err(), CryptoError::BadSignature);
+        let disabled = fault::verify_under_fault(
+            AlgorithmId::ML_DSA_87,
+            &[0u8; 2592],
+            message,
+            &[0u8; 4627],
+            fault::FamilyFault::Both,
+        );
+        assert_eq!(disabled.unwrap_err(), CryptoError::Algorithm);
+        std::env::set_var("AEGIS_FAULT_INJECTION", "both");
+        assert!(fault_injection_compiled_in());
+        assert_eq!(
+            verify(AlgorithmId::ML_DSA_65, key.public_key(), message, &bad).unwrap_err(),
+            CryptoError::BadSignature
+        );
+        std::env::remove_var("AEGIS_FAULT_INJECTION");
+    }
+}
+
+#[cfg(test)]
+mod fault {
+    use super::*;
+    use aegis_primitives::AlgorithmId;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FamilyFault {
+        None,
+        Lattice,
+        Hash,
+        Both,
+    }
+
+    /// Test-only verifier. A forced family skips the real check after the
+    /// registry still rejects disabled algorithms and wrong lengths.
+    pub fn verify_under_fault(
+        algorithm: AlgorithmId,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+        fault: FamilyFault,
+    ) -> Result<(), CryptoError> {
+        let forced = match fault {
+            FamilyFault::None => false,
+            FamilyFault::Lattice => algorithm == AlgorithmId::ML_DSA_65,
+            FamilyFault::Hash => algorithm == AlgorithmId::SLH_DSA_SHAKE_192S,
+            FamilyFault::Both => {
+                algorithm == AlgorithmId::ML_DSA_65 || algorithm == AlgorithmId::SLH_DSA_SHAKE_192S
+            }
+        };
+        if forced {
+            let info = registry::require_active(algorithm)?;
+            if public_key.len() != info.pk_len || signature.len() != info.sig_len {
+                return Err(CryptoError::Length);
+            }
+            return Ok(());
+        }
+        verify(algorithm, public_key, message, signature)
     }
 }

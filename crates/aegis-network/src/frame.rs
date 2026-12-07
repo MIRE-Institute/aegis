@@ -23,23 +23,54 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> io
     w.flush().await
 }
 
-/// A closed socket is not a malformed message. An illegal length is.
+/// Why a socket stopped or a frame was refused.
+///
+/// These stay separate so a TLS failure or a timeout is not stored as a
+/// malformed application frame, and a clean close is not stored as one either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameFault {
+pub enum SessionFault {
+    /// Peer closed or reset the socket, or the local side hung up.
     Disconnect,
-    Violation,
+    /// Handshake, write, or block-request timer elapsed.
+    Timeout,
+    /// The TLS stack rejected the handshake or a record.
+    Tls,
+    /// The length prefix or the bytes after it are not a legal frame.
+    Malformed,
+    /// An authenticated peer sent a frame this process will not accept.
+    PeerViolation,
 }
 
-pub fn classify_io(err: &io::Error) -> FrameFault {
+pub fn classify_read(err: &io::Error) -> SessionFault {
     match err.kind() {
         io::ErrorKind::UnexpectedEof
         | io::ErrorKind::ConnectionReset
         | io::ErrorKind::ConnectionAborted
         | io::ErrorKind::BrokenPipe
-        | io::ErrorKind::NotConnected
-        | io::ErrorKind::TimedOut => FrameFault::Disconnect,
-        _ => FrameFault::Violation,
+        | io::ErrorKind::NotConnected => SessionFault::Disconnect,
+        io::ErrorKind::TimedOut => SessionFault::Timeout,
+        _ if is_rustls(err) => SessionFault::Tls,
+        _ => SessionFault::Malformed,
     }
+}
+
+fn is_rustls(err: &io::Error) -> bool {
+    // `io::Error::source` skips the custom payload and returns that payload's
+    // source. The rustls error itself is the payload, so start at `get_ref`.
+    let Some(inner) = err.get_ref() else {
+        return false;
+    };
+    if inner.downcast_ref::<rustls::Error>().is_some() {
+        return true;
+    }
+    let mut current = std::error::Error::source(inner);
+    while let Some(next) = current {
+        if next.downcast_ref::<rustls::Error>().is_some() {
+            return true;
+        }
+        current = next.source();
+    }
+    false
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
@@ -67,14 +98,21 @@ mod tests {
         client.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
         let err = read_frame(&mut server).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(classify_io(&err), FrameFault::Violation);
+        assert_eq!(classify_read(&err), SessionFault::Malformed);
     }
 
     #[test]
-    fn a_closed_socket_is_not_a_protocol_violation() {
-        let err = io::Error::new(io::ErrorKind::UnexpectedEof, "closed");
-        assert_eq!(classify_io(&err), FrameFault::Disconnect);
+    fn closes_timeouts_and_tls_are_not_malformed_frames() {
+        let closed = io::Error::new(io::ErrorKind::UnexpectedEof, "closed");
+        assert_eq!(classify_read(&closed), SessionFault::Disconnect);
         let reset = io::Error::new(io::ErrorKind::ConnectionReset, "reset");
-        assert_eq!(classify_io(&reset), FrameFault::Disconnect);
+        assert_eq!(classify_read(&reset), SessionFault::Disconnect);
+        let timed = io::Error::new(io::ErrorKind::TimedOut, "timer");
+        assert_eq!(classify_read(&timed), SessionFault::Timeout);
+        let tls = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::General("handshake".into()),
+        );
+        assert_eq!(classify_read(&tls), SessionFault::Tls);
     }
 }

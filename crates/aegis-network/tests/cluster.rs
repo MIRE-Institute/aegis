@@ -25,6 +25,9 @@ struct Status {
     peers: usize,
     rejected_hellos: u64,
     bad_frames: u64,
+    malformed_frames: u64,
+    tls_errors: u64,
+    timeouts: u64,
     paused: bool,
 }
 
@@ -158,12 +161,24 @@ async fn five_nodes_sync_partition_and_reject_a_foreign_genesis() {
         wait_status(node, move |status| status.height == 5 && status.tip == tip).await;
     }
 
+    let before = status_of(&nodes[0]).await;
     let mut garbage = TcpStream::connect(nodes[0].bound.listen).await.unwrap();
+    // These bytes arrive before a ClientHello, so the TLS stack rejects them.
+    // They are not an application frame.
     garbage.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
     let _ = garbage.read(&mut [0u8; 8]).await;
     let after = status_of(&nodes[0]).await;
     assert_eq!(after.height, 5);
-    assert!(after.bad_frames >= 1, "{after:?}");
+    assert!(
+        after.tls_errors > before.tls_errors,
+        "before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        after.malformed_frames, before.malformed_frames,
+        "before={before:?} after={after:?}"
+    );
+    assert!(after.timeouts >= before.timeouts);
+    assert!(after.bad_frames >= before.bad_frames);
 
     let foreign_home = root.join("foreign");
     let (foreign_genesis, foreign_state) = structural_genesis([8u8; 32]);
@@ -209,6 +224,35 @@ async fn five_nodes_sync_partition_and_reject_a_foreign_genesis() {
         node.shutdown.send(true).unwrap();
         let _ = timeout(Duration::from_secs(5), node.task).await;
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn handshake_cap_closes_connections_past_the_limit() {
+    let root = std::env::temp_dir().join(format!("aegis-cap-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let home = root.join("node");
+    let (genesis, state) = structural_genesis([7u8; 32]);
+    aegis_chain::Chain::initialize(&home, &genesis, &state).unwrap();
+    let node = start(&home).await;
+    let mut sockets = Vec::new();
+    for _ in 0..40 {
+        sockets.push(TcpStream::connect(node.bound.listen).await.unwrap());
+    }
+    sleep(Duration::from_millis(500)).await;
+    let mut open = 0u32;
+    for mut socket in sockets {
+        let mut buf = [0u8; 1];
+        match timeout(Duration::from_millis(200), socket.read(&mut buf)).await {
+            Err(_) => open += 1,
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(_)) => open += 1,
+        }
+    }
+    assert!(open <= 32, "handshake cap held {open}");
+    assert!(open >= 1, "listener accepted nobody");
+    node.shutdown.send(true).unwrap();
+    let _ = timeout(Duration::from_secs(5), node.task).await;
     let _ = std::fs::remove_dir_all(&root);
 }
 

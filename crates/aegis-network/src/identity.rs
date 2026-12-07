@@ -157,6 +157,11 @@ pub fn restrict_private(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(not(unix))]
+    {
+        // The file must exist. This crate does not rewrite the Windows DACL.
+        fs::metadata(path)?;
+    }
     Ok(())
 }
 

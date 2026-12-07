@@ -29,6 +29,10 @@ struct StatusBody {
     invalid_blocks: u64,
     rejected_hellos: u64,
     peer_disconnects: u64,
+    timeouts: u64,
+    tls_errors: u64,
+    malformed_frames: u64,
+    peer_violations: u64,
     protocol_violations: u64,
     bad_frames: u64,
     paused: bool,
@@ -108,10 +112,22 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
          # HELP aegis_mempool_txs Transactions in the local pool.\n\
          # TYPE aegis_mempool_txs gauge\n\
          aegis_mempool_txs {txs}\n\
-         # HELP aegis_peer_disconnects Closed sockets and handshake timeouts.\n\
+         # HELP aegis_peer_disconnects Clean closes and resets.\n\
          # TYPE aegis_peer_disconnects counter\n\
          aegis_peer_disconnects {disconnects}\n\
-         # HELP aegis_protocol_violations Malformed frames and rejected handshakes.\n\
+         # HELP aegis_timeouts Handshake, write, and block-request timeouts.\n\
+         # TYPE aegis_timeouts counter\n\
+         aegis_timeouts {timeouts}\n\
+         # HELP aegis_tls_errors TLS handshake or record failures.\n\
+         # TYPE aegis_tls_errors counter\n\
+         aegis_tls_errors {tls}\n\
+         # HELP aegis_malformed_frames Illegal lengths and undecodable frames.\n\
+         # TYPE aegis_malformed_frames counter\n\
+         aegis_malformed_frames {malformed}\n\
+         # HELP aegis_peer_violations Authenticated peer frames this process rejected.\n\
+         # TYPE aegis_peer_violations counter\n\
+         aegis_peer_violations {peer_violations}\n\
+         # HELP aegis_protocol_violations Sum of malformed frames and authenticated peer violations.\n\
          # TYPE aegis_protocol_violations counter\n\
          aegis_protocol_violations {violations}\n\
          # HELP aegis_invalid_blocks Blocks rejected by consensus.\n\
@@ -124,6 +140,10 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
         peers = view.peers,
         txs = view.mempool_txs,
         disconnects = view.peer_disconnects,
+        timeouts = view.timeouts,
+        tls = view.tls_errors,
+        malformed = view.malformed_frames,
+        peer_violations = view.peer_violations,
         violations = view.protocol_violations,
         blocks = view.invalid_blocks,
         hellos = view.rejected_hellos,
@@ -147,6 +167,10 @@ async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusC
         invalid_blocks: view.invalid_blocks,
         rejected_hellos: view.rejected_hellos,
         peer_disconnects: view.peer_disconnects,
+        timeouts: view.timeouts,
+        tls_errors: view.tls_errors,
+        malformed_frames: view.malformed_frames,
+        peer_violations: view.peer_violations,
         protocol_violations: view.protocol_violations,
         bad_frames: view.bad_frames,
         paused: view.paused,

@@ -760,4 +760,124 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, LedgerError::Balance);
     }
+
+    #[test]
+    fn a_hash_only_witness_is_rejected_and_leaves_the_balance() {
+        let (state, id) = state_with(1_000, FeeSchedule::ZERO);
+        let spend_b = policy(Role::Spend, 0x61);
+        let recovery_b = policy(Role::Recovery, 0x71);
+        let id_b =
+            derive_account_id(&DEVNET_NETWORK_ID, &[2u8; 32], &spend_b, &recovery_b).unwrap();
+        let mut state = state;
+        state
+            .effect_create(
+                id,
+                Account::genesis(id_b, Amount::ZERO, spend_b, recovery_b).unwrap(),
+                Amount::new(100),
+                0,
+            )
+            .unwrap();
+        let prepared = prepare(
+            &state,
+            Draft::Transfer {
+                from: id_b,
+                to: id,
+                amount: Amount::new(1),
+                expiry_height: 20,
+            },
+        )
+        .unwrap();
+        let only_hash: Vec<_> = prepared
+            .required
+            .iter()
+            .filter(|signer| signer.algorithm == AlgorithmId::SLH_DSA_SHAKE_192S)
+            .map(|signer| Witness {
+                role: signer.role,
+                key_id: signer.key_id,
+                algorithm: signer.algorithm,
+                signature: vec![0u8; 16224],
+            })
+            .collect();
+        let bytes = seal(&prepared.intent, only_hash).unwrap();
+        assert_eq!(apply(&state, &bytes).unwrap_err(), LedgerError::AuthSet);
+        assert_eq!(state.account(id_b).unwrap().balance().atomic(), 100);
+    }
+
+    #[test]
+    fn a_spent_nonce_is_rejected_before_signatures() {
+        let (mut state, id) = state_with(1_000, FeeSchedule::ZERO);
+        let spend_b = policy(Role::Spend, 0x62);
+        let recovery_b = policy(Role::Recovery, 0x72);
+        let id_b =
+            derive_account_id(&DEVNET_NETWORK_ID, &[3u8; 32], &spend_b, &recovery_b).unwrap();
+        state
+            .effect_create(
+                id,
+                Account::genesis(id_b, Amount::ZERO, spend_b, recovery_b).unwrap(),
+                Amount::new(50),
+                0,
+            )
+            .unwrap();
+        let prepared = prepare(
+            &state,
+            Draft::Transfer {
+                from: id,
+                to: id_b,
+                amount: Amount::new(1),
+                expiry_height: 20,
+            },
+        )
+        .unwrap();
+        let bytes = seal_prepared(&prepared, Vec::new()).unwrap();
+        state.effect_transfer(id, id_b, Amount::new(1), 0).unwrap();
+        let balance = state.account(id).unwrap().balance().atomic();
+        assert_eq!(apply(&state, &bytes).unwrap_err(), LedgerError::Nonce);
+        assert_eq!(state.account(id).unwrap().balance().atomic(), balance);
+    }
+
+    #[test]
+    fn an_unchanged_spend_policy_is_rejected() {
+        let (state, id) = state_with(1_000, FeeSchedule::ZERO);
+        let err = prepare(
+            &state,
+            Draft::RotateSpend {
+                subject: id,
+                new_policy: policy(Role::Spend, 0x11),
+                expiry_height: 10,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, LedgerError::UnchangedPolicy);
+        assert_eq!(state.account(id).unwrap().balance().atomic(), 1_000);
+    }
+
+    #[test]
+    fn finalize_recovery_without_a_pending_request_is_rejected() {
+        let (state, id) = state_with(1_000, FeeSchedule::ZERO);
+        let err = prepare(
+            &state,
+            Draft::FinalizeRecovery {
+                subject: id,
+                expiry_height: 10,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, LedgerError::PendingMismatch);
+        assert_eq!(state.account(id).unwrap().balance().atomic(), 1_000);
+    }
+
+    #[test]
+    fn cancel_recovery_on_an_active_account_is_rejected() {
+        let (state, id) = state_with(1_000, FeeSchedule::ZERO);
+        let err = prepare(
+            &state,
+            Draft::CancelRecovery {
+                subject: id,
+                expiry_height: 10,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, LedgerError::Status);
+        assert_eq!(state.account(id).unwrap().balance().atomic(), 1_000);
+    }
 }

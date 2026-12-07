@@ -21,7 +21,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::{sleep, timeout};
 
-use crate::frame::{classify_io, read_frame, write_frame, FrameFault, MAX_FRAME};
+use crate::frame::{classify_read, read_frame, write_frame, SessionFault, MAX_FRAME};
 use crate::identity::{
     self, ensure_identity, verify_binding, Identity, EXPORTER_LABEL, EXPORTER_LEN,
 };
@@ -93,9 +93,17 @@ pub struct Status {
     pub invalid_txs: u64,
     pub invalid_blocks: u64,
     pub rejected_hellos: u64,
-    /// Closed sockets and handshake timeouts. Not a malformed message.
+    /// Clean closes and resets. Not a timeout and not a TLS failure.
     pub peer_disconnects: u64,
-    /// Illegal lengths, undecodable frames, and failed handshakes that are not a close.
+    /// Handshake, write, and block-request timers.
+    pub timeouts: u64,
+    /// TLS handshake or record failures.
+    pub tls_errors: u64,
+    /// Illegal lengths and undecodable frames.
+    pub malformed_frames: u64,
+    /// Authenticated peer sent a frame this process rejected.
+    pub peer_violations: u64,
+    /// `malformed_frames + peer_violations`. Timeouts and TLS errors are not included.
     pub protocol_violations: u64,
     /// `peer_disconnects + protocol_violations`. Kept so older status readers still parse.
     pub bad_frames: u64,
@@ -156,7 +164,10 @@ struct Counters {
     invalid_blocks: u64,
     rejected_hellos: u64,
     peer_disconnects: u64,
-    protocol_violations: u64,
+    timeouts: u64,
+    tls_errors: u64,
+    malformed_frames: u64,
+    peer_violations: u64,
 }
 
 pub struct Hub {
@@ -171,7 +182,7 @@ pub struct Hub {
     pause_rx: watch::Receiver<bool>,
     mining: AtomicBool,
     mine_interval: Duration,
-    stats: Mutex<Counters>,
+    stats: std::sync::Mutex<Counters>,
     identity: Identity,
     pub token: String,
     provider: Arc<rustls::crypto::CryptoProvider>,
@@ -293,7 +304,7 @@ pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
         pause_rx,
         mining: AtomicBool::new(cfg.mine),
         mine_interval: cfg.mine_interval,
-        stats: Mutex::new(Counters::default()),
+        stats: std::sync::Mutex::new(Counters::default()),
         identity,
         token,
         provider,
@@ -412,12 +423,13 @@ impl Hub {
         let chain = self.chain.lock().await;
         let pool = self.pool.lock().await;
         let peers = self.peers.lock().await;
-        let stats = self.stats.lock().await;
+        let stats = self.stats.lock().unwrap_or_else(|err| err.into_inner());
         let paused = *self.pause_rx.borrow();
         let ahead = peers
             .connected
             .values()
             .any(|peer| chain.prefers(peer.work, peer.tip));
+        let protocol_violations = stats.malformed_frames.saturating_add(stats.peer_violations);
         Status {
             height: chain.height(),
             tip: chain.tip_id().to_string(),
@@ -430,8 +442,12 @@ impl Hub {
             invalid_blocks: stats.invalid_blocks,
             rejected_hellos: stats.rejected_hellos,
             peer_disconnects: stats.peer_disconnects,
-            protocol_violations: stats.protocol_violations,
-            bad_frames: stats.peer_disconnects + stats.protocol_violations,
+            timeouts: stats.timeouts,
+            tls_errors: stats.tls_errors,
+            malformed_frames: stats.malformed_frames,
+            peer_violations: stats.peer_violations,
+            protocol_violations,
+            bad_frames: stats.peer_disconnects.saturating_add(protocol_violations),
             paused,
             peer_id: self.identity.peer_id().to_string(),
             state: chain
@@ -710,8 +726,14 @@ async fn handshake_client(
         .map_err(|_| NetError::Msg("server name"))?;
     let tls = timeout(Duration::from_secs(10), connector.connect(name, stream))
         .await
-        .map_err(|_| NetError::Msg("handshake timeout"))?
-        .map_err(|err| NetError::Tls(err.to_string()))?;
+        .map_err(|_| {
+            note_fault(&hub, SessionFault::Timeout);
+            NetError::Msg("handshake timeout")
+        })?
+        .map_err(|err| {
+            note_fault(&hub, handshake_fault(&err));
+            NetError::Tls(err.to_string())
+        })?;
     let binding = channel_binding(tls.get_ref().1, hub.identity.cert_der())?;
     session(hub, tls, remote, true, Some(seed), binding).await
 }
@@ -736,11 +758,11 @@ async fn handshake_server(
     let tls = timeout(Duration::from_secs(10), acceptor.accept(stream))
         .await
         .map_err(|_| {
-            note_fault(&hub, FrameFault::Disconnect);
+            note_fault(&hub, SessionFault::Timeout);
             NetError::Msg("handshake timeout")
         })?
         .map_err(|err| {
-            note_fault(&hub, classify_io(&err));
+            note_fault(&hub, handshake_fault(&err));
             NetError::Tls(err.to_string())
         })?;
     let binding = channel_binding(tls.get_ref().1, hub.identity.cert_der())?;
@@ -815,12 +837,12 @@ where
     let frame = match read_frame(&mut stream).await {
         Ok(frame) => frame,
         Err(err) => {
-            note_fault(&hub, classify_io(&err));
+            note_fault(&hub, classify_read(&err));
             return Err(NetError::Msg("peer frame"));
         }
     };
     if frame.len() > MAX_FRAME {
-        note_fault(&hub, FrameFault::Violation);
+        note_fault(&hub, SessionFault::Malformed);
         return Err(NetError::Msg("peer frame"));
     }
     let Message::Hello(their) = decode(&frame).map_err(|_| NetError::Msg("hello"))? else {
@@ -867,7 +889,7 @@ where
     };
     let mut local = consider_sync(&hub, &mut fetch, their.height, their.work, their.tip).await;
     let (read, mut write) = tokio::io::split(stream);
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>, FrameFault>>(8);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>, SessionFault>>(8);
     let reader = tokio::spawn(async move {
         let mut read = read;
         loop {
@@ -878,7 +900,7 @@ where
                     }
                 }
                 Err(err) => {
-                    let _ = frame_tx.send(Err(classify_io(&err))).await;
+                    let _ = frame_tx.send(Err(classify_read(&err))).await;
                     break;
                 }
             }
@@ -893,17 +915,21 @@ where
     let result = loop {
         if let Some(since) = fetch.waiting {
             if since.elapsed() > Duration::from_secs(15) {
+                // A slow honest peer during genesis catch-up hits this timer.
+                // That is a timeout, not a malformed frame.
+                note_fault(&hub, SessionFault::Timeout);
                 break Err(NetError::Msg("block request timed out"));
             }
         }
-        let mut write_failed = false;
+        let mut write_failed = None;
         for message in local.drain(..) {
-            if write_message(&mut write, &message).await.is_err() {
-                write_failed = true;
+            if let Err(err) = write_message(&mut write, &message).await {
+                write_failed = Some(err);
                 break;
             }
         }
-        if write_failed {
+        if let Some(err) = write_failed {
+            note_fault(&hub, write_fault(&err));
             break Err(NetError::Msg("write"));
         }
         tokio::select! {
@@ -924,7 +950,7 @@ where
                 }
                 frame_count = frame_count.saturating_add(1);
                 if frame_count > MAX_FRAMES_PER_SEC {
-                    note_fault(&hub, FrameFault::Violation);
+                    note_fault(&hub, SessionFault::PeerViolation);
                     break Err(NetError::Msg("peer rate"));
                 }
                 last_rx = Instant::now();
@@ -940,7 +966,7 @@ where
                         }
                     }
                     Err(_) => {
-                        note_fault(&hub, FrameFault::Violation);
+                        note_fault(&hub, SessionFault::PeerViolation);
                         if penalize(&hub, peer_id, 20).await {
                             break Err(NetError::Msg("peer banned"));
                         }
@@ -950,12 +976,14 @@ where
             }
             outgoing = out_rx.recv() => {
                 let Some(message) = outgoing else { break Ok(()) };
-                if write_message(&mut write, &message).await.is_err() {
+                if let Err(err) = write_message(&mut write, &message).await {
+                    note_fault(&hub, write_fault(&err));
                     break Err(NetError::Msg("write"));
                 }
             }
             _ = ping.tick() => {
                 if last_rx.elapsed() > Duration::from_secs(60) {
+                    note_fault(&hub, SessionFault::Disconnect);
                     break Err(NetError::Msg("peer silent"));
                 }
                 let _ = write_message(&mut write, &Message::Ping(ping_nonce())).await;
@@ -1041,7 +1069,7 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
                     Err(_) => {
                         drop(pool);
                         drop(chain);
-                        let mut stats = hub.stats.lock().await;
+                        let mut stats = lock_stats(&hub.stats);
                         stats.invalid_blocks += 1;
                         handled.ban = true;
                         None
@@ -1107,7 +1135,7 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
                     gossip(hub, Message::TxInv(vec![id]), Some(peer_id)).await;
                 }
                 Err(Reject::Invalid) => {
-                    hub.stats.lock().await.invalid_txs += 1;
+                    lock_stats(&hub.stats).invalid_txs += 1;
                     let mut peers = hub.peers.lock().await;
                     let count = peers.invalid_tx.entry(peer_id).or_insert(0);
                     *count = count.saturating_add(1);
@@ -1272,7 +1300,7 @@ async fn check_hello(
 }
 
 async fn reject_hello(hub: &Hub) {
-    hub.stats.lock().await.rejected_hellos += 1;
+    lock_stats(&hub.stats).rejected_hellos += 1;
 }
 
 async fn penalize(hub: &Hub, id: HashPair, amount: i32) -> bool {
@@ -1353,15 +1381,45 @@ impl Drop for HandshakeSlot<'_> {
     }
 }
 
-fn note_fault(hub: &Hub, fault: FrameFault) {
-    let Ok(mut stats) = hub.stats.try_lock() else {
-        return;
-    };
+fn note_fault(hub: &Hub, fault: SessionFault) {
+    // A failed directory-style swallow is the storage bug. Here a contended
+    // counter must still move: `into_inner` keeps the increment.
+    //
+    // The 2026-12-07 Windows join counted tens of `protocol_violations` while
+    // height was still climbing and `rejected_hellos` on the peer stayed 0.
+    // TLS record errors and non-EOF read failures shared that counter with
+    // malformed frames. Those reads are `tls_errors` or `peer_disconnects` now.
+    let mut stats = lock_stats(&hub.stats);
     match fault {
-        FrameFault::Disconnect => stats.peer_disconnects = stats.peer_disconnects.saturating_add(1),
-        FrameFault::Violation => {
-            stats.protocol_violations = stats.protocol_violations.saturating_add(1);
+        SessionFault::Disconnect => {
+            stats.peer_disconnects = stats.peer_disconnects.saturating_add(1);
         }
+        SessionFault::Timeout => stats.timeouts = stats.timeouts.saturating_add(1),
+        SessionFault::Tls => stats.tls_errors = stats.tls_errors.saturating_add(1),
+        SessionFault::Malformed => {
+            stats.malformed_frames = stats.malformed_frames.saturating_add(1);
+        }
+        SessionFault::PeerViolation => {
+            stats.peer_violations = stats.peer_violations.saturating_add(1);
+        }
+    }
+}
+
+fn lock_stats(stats: &std::sync::Mutex<Counters>) -> std::sync::MutexGuard<'_, Counters> {
+    stats.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn handshake_fault(err: &std::io::Error) -> SessionFault {
+    match classify_read(err) {
+        SessionFault::Malformed => SessionFault::Tls,
+        other => other,
+    }
+}
+
+fn write_fault(err: &NetError) -> SessionFault {
+    match err {
+        NetError::Msg("write timeout") => SessionFault::Timeout,
+        _ => SessionFault::Disconnect,
     }
 }
 
