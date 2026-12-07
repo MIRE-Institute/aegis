@@ -12,7 +12,6 @@ This tree is a local devnet ledger: canonical encoding, the algorithm registry, 
 - `fips204` 0.5.0 and `fips205` 0.5.0 match FIPS 204/205 and have not been independently audited. Tests cross-check them with RustCrypto `ml-dsa` 0.1.2 and `slh-dsa` 0.2.0-rc.5. The SLH crate is a release candidate and is not a consensus dependency. `oqs` 0.11.0 is not used: its bundled liboqs 0.13.0 has a non-conforming AVX2 ML-DSA verifier.
 - A dual hash `SHA-384 || SHA3-384` is the commitment format. Concatenation is not a proof of every combined property.
 - The local state file detects torn writes. It does not stop an operator from rewriting their own database.
-- The license line `MIT OR Apache-2.0` is a candidate pending owner approval. This repository is not a release.
 
 ## Build
 
@@ -40,3 +39,12 @@ Command spelling is in `docs/protocol/m1-cli.md`.
 ## Layout
 
 `aegis-primitives`, `aegis-codec`, `aegis-crypto`, `aegis-policy`, `aegis-state`, `aegis-tree`, `aegis-ledger`, `aegis-storage`, `aegis-chain`, `aegis-network`, `aegis-wallet`, `aegis-node`, and `aegis-testkit`. Five-process Docker Compose is in `deploy/devnet`.
+
+## License
+
+Copyright 2026 Aegis contributors. Published by MIRE with the project owner's
+authorization. Aegis is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for attribution. Third-party dependencies retain their own
+licenses. The license permits commercial use and proprietary derivatives; it
+does not require every derivative to publish its source code, and it does not
+grant rights to MIRE's or Aegis's trademarks beyond the license's stated exceptions.

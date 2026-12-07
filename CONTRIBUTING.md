@@ -6,4 +6,7 @@ Consensus crates must stay free of `unsafe`, wall-clock reads, and ambient rando
 
 Run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` before sending a change. Do not commit vault files or walkthrough home directories.
 
-The license header is a candidate `MIT OR Apache-2.0` and is not permission to publish the project.
+Aegis is licensed under Apache-2.0. Unless explicitly stated otherwise, contributions
+intentionally submitted for inclusion are provided under Apache-2.0, as described
+in Section 5 of [LICENSE](LICENSE). Only submit material you have the right to
+contribute, and retain applicable copyright and attribution notices.
