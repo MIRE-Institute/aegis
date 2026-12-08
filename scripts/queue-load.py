@@ -109,7 +109,7 @@ def run(args,root):
         for account in range(8):origin.request('POST','/tx',transfers[32,account],expected=429)
         marker('full-replicated')
         old_snapshot=snapshot(origin.home);old_status=origin.status();identity=origin.peer_id
-        telemetry.sample();nodes.remove(origin)
+        telemetry.sample();guard.expected_exits.add(origin.process);nodes.remove(origin)
         origin.process.kill();origin.process.wait(timeout=10);origin.close()
         # Consistent disposable checkpoint retained for a separate old-binary
         # comparison. It contains temporary transport keys and stays private.

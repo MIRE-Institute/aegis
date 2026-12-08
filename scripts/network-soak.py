@@ -47,6 +47,7 @@ class Guard:
                        "rss_bytes": 512*1024**2, "node_cpu_seconds": 120,
                        "fixture_cpu_seconds": 1800}
         self.reason = None
+        self.expected_exits = set()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.monitor, daemon=True)
         self.thread.start()
@@ -64,7 +65,7 @@ class Guard:
                         reason = "host available memory below 1 GiB"
                 if self.telemetry.results.get("sampling_errors"):
                     reason = "resource sampling failed"
-                if any(n.process.poll() is not None for n in list(self.nodes)):
+                if any(n.process.poll() is not None and n.process not in self.expected_exits for n in list(self.nodes)):
                     reason = "owned node exited unexpectedly"
                 if reason:
                     self.reason = reason

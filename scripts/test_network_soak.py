@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 
 spec=importlib.util.spec_from_file_location('soak',Path(__file__).with_name('network-soak.py'))
 soak=importlib.util.module_from_spec(spec)
@@ -46,6 +47,17 @@ class SoakTests(unittest.TestCase):
                 self.assertEqual(guard.reason,'origin RSS')
                 with self.assertRaisesRegex(RuntimeError,'resource stop'):
                     guard.check()
+                guard.close()
+                # A monitor snapshot may still contain a deliberately stopped
+                # node. Mark the process before termination to avoid that race.
+                Samples.results={}
+                node=SimpleNamespace(process=children[1],proxy=SimpleNamespace(count=lambda:0))
+                guard=soak.Guard(Path(root),Samples(),children[1:],[node])
+                guard.expected_exits.add(children[1])
+                children[1].terminate();children[1].wait(timeout=5)
+                time.sleep(2.3)
+                guard.check()
+                self.assertIsNone(guard.reason)
                 guard.close()
         finally:
             if guard:
