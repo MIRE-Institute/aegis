@@ -39,6 +39,15 @@ pub enum ChainError {
     State(#[from] StateError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    #[error(
+        "block {id} persistence outcome is uncertain; reopen the chain before retrying: {cause}"
+    )]
+    PersistenceUncertain {
+        id: HashPair,
+        cause: Box<ChainError>,
+    },
+    #[error("storage is unavailable after an uncertain write; reopen the chain before retrying")]
+    StorageUnavailable,
     #[error("codec: {0}")]
     Codec(#[from] aegis_codec::CodecError),
     #[error("block fails consensus checks: {0}")]
@@ -51,6 +60,15 @@ pub enum ChainError {
     Crypto(#[from] aegis_crypto::CryptoError),
 }
 
+impl ChainError {
+    pub fn is_storage_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Store(_) | Self::PersistenceUncertain { .. } | Self::StorageUnavailable
+        )
+    }
+}
+
 pub struct Chain {
     store: Option<Store>,
     view: GenesisView,
@@ -60,6 +78,7 @@ pub struct Chain {
     work: Work,
     ids: Vec<HashPair>,
     records: BTreeMap<HashPair, Record>,
+    storage_ready: bool,
 }
 
 struct Record {
@@ -132,11 +151,27 @@ impl Chain {
             work: Work::from_bytes(tip.work),
             ids: tip.ids,
             records: BTreeMap::new(),
+            storage_ready: true,
         })
     }
 
     pub fn state(&self) -> &LedgerState {
         &self.state
+    }
+
+    /// False after a failed persistence attempt. Cached views then describe the
+    /// last acknowledged checkpoint, not the possibly newer state on disk.
+    /// Construct a new chain with `open` to validate the selected disk checkpoint.
+    pub fn storage_ready(&self) -> bool {
+        self.storage_ready
+    }
+
+    fn require_storage(&self) -> Result<(), ChainError> {
+        if self.storage_ready {
+            Ok(())
+        } else {
+            Err(ChainError::StorageUnavailable)
+        }
     }
 
     pub fn view(&self) -> &GenesisView {
@@ -200,6 +235,7 @@ impl Chain {
         transactions: Vec<Vec<u8>>,
         nonce_start: u64,
     ) -> Result<Outcome, ChainError> {
+        self.require_storage()?;
         let bytes = self.assemble(parent, timestamp, recipient, &transactions, nonce_start)?;
         self.ingest(bytes, None)
     }
@@ -232,6 +268,20 @@ impl Chain {
         self.records.get(&id).map(|record| record.bytes.clone())
     }
 
+    pub fn has_block(&self, id: HashPair) -> bool {
+        self.records.contains_key(&id)
+    }
+
+    /// A body left by an unacknowledged tip write can be known without being
+    /// canonical. A better candidate must be fetched/ingested again and checked.
+    pub fn needs_revalidation(&self, id: HashPair) -> bool {
+        self.storage_ready
+            && self
+                .records
+                .get(&id)
+                .is_some_and(|r| self.prefers(r.cumulative, id))
+    }
+
     /// Canonical headers beginning at `height`. Height 0 is the genesis state and has no header.
     pub fn headers_from(&self, height: u64, limit: usize) -> Vec<Vec<u8>> {
         if height == 0 || limit == 0 {
@@ -259,6 +309,17 @@ impl Chain {
     }
 
     pub fn ingest(&mut self, bytes: Vec<u8>, now: Option<u64>) -> Result<Outcome, ChainError> {
+        self.ingest_with(bytes, now, |chain| chain.save())
+    }
+
+    // Private persistence seam: production always calls the real save sequence.
+    fn ingest_with(
+        &mut self,
+        bytes: Vec<u8>,
+        now: Option<u64>,
+        save: impl FnOnce(&mut Self) -> Result<(), ChainError>,
+    ) -> Result<Outcome, ChainError> {
+        self.require_storage()?;
         if bytes.len() > MAX_BLOCK_BYTES {
             return Err(ChainError::Consensus("block exceeds 4 MiB"));
         }
@@ -273,9 +334,17 @@ impl Chain {
         if header.bytes().as_slice() != &bytes[..HEADER_LEN] {
             return Err(ChainError::Consensus("header bytes are not canonical"));
         }
-        if self.records.contains_key(&id) || id == self.genesis_id {
+        if id == self.genesis_id
+            || self
+                .records
+                .get(&id)
+                .is_some_and(|record| !self.prefers(record.cumulative, id))
+        {
             return Err(ChainError::Consensus("duplicate block"));
         }
+        // A complete block/snapshot can survive a failed tip commit. Explicit
+        // re-ingestion revalidates a better candidate; merely opening the disk
+        // never adopts it. Known canonical/lighter records remain cheap duplicates.
         if let Some(now) = now {
             if header.timestamp > now.saturating_add(FUTURE_SKEW_SECONDS) {
                 return Err(ChainError::Future);
@@ -316,7 +385,9 @@ impl Chain {
             .checked_add(block_work)
             .ok_or(ChainError::Consensus("cumulative work overflow"))?;
         let old_ids = self.ids.clone();
-        self.records.insert(
+        let old_state = self.state.clone();
+        let old_work = self.work;
+        let displaced = self.records.insert(
             id,
             Record {
                 bytes,
@@ -329,13 +400,37 @@ impl Chain {
         let better = cumulative > self.work || (cumulative == self.work && id < self.tip_id());
         let mut depth = 0;
         if better {
-            let new_ids = self.walk(id)?;
+            let new_ids = match self.walk(id) {
+                Ok(ids) => ids,
+                Err(err) => {
+                    if let Some(record) = displaced {
+                        self.records.insert(id, record);
+                    } else {
+                        self.records.remove(&id);
+                    }
+                    return Err(err);
+                }
+            };
             depth = orphan_depth(&old_ids, &new_ids);
             self.ids = new_ids;
             self.work = cumulative;
             self.state = post_state;
         }
-        self.save()?;
+        if let Err(cause) = save(self) {
+            self.ids = old_ids;
+            self.state = old_state;
+            self.work = old_work;
+            if let Some(record) = displaced {
+                self.records.insert(id, record);
+            } else {
+                self.records.remove(&id);
+            }
+            self.storage_ready = false;
+            return Err(ChainError::PersistenceUncertain {
+                id,
+                cause: Box::new(cause),
+            });
+        }
         Ok(Outcome {
             id,
             height: self.records[&id].header.height,
@@ -756,6 +851,9 @@ fn parse_coinbase(bytes: &[u8]) -> Option<(u64, HashPair, u128, u128)> {
 }
 
 #[cfg(test)]
+mod persistence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use aegis_ledger::{serialize_genesis, GenesisSpec};
@@ -771,7 +869,7 @@ mod tests {
         params
     }
 
-    fn started(subsidy: u128, maturity: u64) -> (Chain, HashPair, Vec<u8>) {
+    pub(super) fn started(subsidy: u128, maturity: u64) -> (Chain, HashPair, Vec<u8>) {
         let spend = Policy::seal(
             Role::Spend,
             vec![

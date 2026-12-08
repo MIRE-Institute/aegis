@@ -18,8 +18,13 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout};
 
+#[path = "support/retry_fixture.rs"]
+mod retry_fixture;
+
 #[derive(Debug, Deserialize)]
 struct Status {
+    storage_ready: bool,
+    invalid_blocks: u64,
     state: String,
     height: u64,
     tip: String,
@@ -45,6 +50,189 @@ struct Running {
     task: tokio::task::JoinHandle<Result<(), aegis_network::NetError>>,
     bound: Bound,
     token: String,
+}
+
+async fn raw_rpc(
+    node: &Running,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    admin: bool,
+) -> (u16, String) {
+    let mut socket = TcpStream::connect(node.bound.rpc).await.unwrap();
+    let authorization = if admin {
+        format!("Authorization: Bearer {}\r\n", node.token)
+    } else {
+        String::new()
+    };
+    let header=format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{authorization}Content-Length: {}\r\n\r\n",body.len());
+    socket.write_all(header.as_bytes()).await.unwrap();
+    socket.write_all(body).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), socket.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let response = String::from_utf8(response).unwrap();
+    let (header, body) = response.split_once("\r\n\r\n").unwrap();
+    (
+        header.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        body.to_string(),
+    )
+}
+
+async fn stop(node: Running) {
+    node.shutdown.send(true).unwrap();
+    timeout(Duration::from_secs(5), node.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn uncertain_mining_quarantines_rpc_and_original_bytes_retry_once_after_restart() {
+    let root = std::env::temp_dir().join(format!("aegis-retry-rpc-{}", std::process::id()));
+    let home = root.join("node");
+    let f = retry_fixture::fixture();
+    aegis_chain::Chain::initialize(&home, &f.genesis, &f.state).unwrap();
+    let node = start(&home).await;
+    let initial = status_of(&node).await;
+    assert!(initial.storage_ready);
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        200
+    );
+    std::fs::create_dir(home.join("state.bin.tmp")).unwrap();
+    let (code, error) = raw_rpc(&node, "POST", "/admin/mine", b"", true).await;
+    assert_eq!(code, 503);
+    assert!(error.contains("uncertain"));
+    let failed = status_of(&node).await;
+    assert!(!failed.storage_ready && !failed.synced && failed.paused);
+    assert_eq!(failed.sync_state, "storage_fault");
+    assert_eq!(failed.height, 0);
+    assert_eq!(failed.state, initial.state);
+    assert_eq!(failed.tip, initial.tip);
+    assert_eq!(failed.mempool_txs, 1);
+    assert_eq!(raw_rpc(&node, "GET", "/health", b"", false).await.0, 503);
+    assert_eq!(
+        raw_rpc(&node, "GET", &format!("/account/{}", f.sender), b"", false)
+            .await
+            .0,
+        503
+    );
+    assert_eq!(
+        raw_rpc(&node, "GET", &format!("/block/{}", initial.tip), b"", false)
+            .await
+            .0,
+        503
+    );
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        503
+    );
+    assert_eq!(
+        raw_rpc(&node, "POST", "/admin/resume", b"", true).await.0,
+        503
+    );
+    assert!(raw_rpc(&node, "GET", "/metrics", b"", false)
+        .await
+        .1
+        .contains("aegis_storage_ready 0"));
+    std::fs::remove_dir(home.join("state.bin.tmp")).unwrap();
+    assert_eq!(
+        raw_rpc(&node, "POST", "/admin/mine", b"", true).await.0,
+        503
+    );
+    stop(node).await;
+
+    let node = start(&home).await;
+    assert_eq!(status_of(&node).await.height, 0);
+    assert_eq!(status_of(&node).await.mempool_txs, 1);
+    // Original bytes are still pending, so duplicate submission is rejected;
+    // the single queued copy is explicitly revalidated and mined exactly once.
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        422
+    );
+    let (code, body) = raw_rpc(&node, "POST", "/admin/mine", b"", true).await;
+    assert_eq!(code, 200);
+    assert!(body.starts_with("mined "));
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[1], false)
+            .await
+            .0,
+        200
+    );
+    stop(node).await;
+
+    // Model a completed block whose acknowledgement the client did not receive.
+    // Keep the previously admitted pool file stale to test restart reconciliation.
+    let mut disk = aegis_chain::Chain::open(&home).unwrap();
+    disk.mine(vec![f.transactions[1].clone()], f.sender)
+        .unwrap();
+    drop(disk);
+    let node = start(&home).await;
+    let recovered = status_of(&node).await;
+    assert!(recovered.storage_ready);
+    assert_eq!(recovered.height, 2);
+    assert_eq!(recovered.mempool_txs, 0);
+    for tx in &f.transactions {
+        assert_eq!(raw_rpc(&node, "POST", "/tx", tx, false).await.0, 422);
+    }
+    assert_eq!(raw_rpc(&node, "GET", "/health", b"", false).await.0, 200);
+    assert!(raw_rpc(&node, "POST", "/admin/mine", b"", true)
+        .await
+        .1
+        .starts_with("mined "));
+    for (id, balance, nonce) in [(f.sender, "998", 2), (f.recipient, "2", 0)] {
+        let (code, body) = raw_rpc(&node, "GET", &format!("/account/{id}"), b"", false).await;
+        assert_eq!(code, 200);
+        let account: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(account["balance_atomic"], balance);
+        assert_eq!(account["nonce"], nonce);
+    }
+    stop(node).await;
+    let disk = aegis_chain::Chain::open(&home).unwrap();
+    assert_eq!(disk.height(), 3);
+    assert_eq!(disk.state().account(f.sender).unwrap().nonce(), 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn local_block_storage_failure_does_not_blame_the_honest_peer() {
+    let root = std::env::temp_dir().join(format!("aegis-peer-storage-{}", std::process::id()));
+    let source_home = root.join("source");
+    let follower_home = root.join("follower");
+    let (genesis, state) = structural_genesis([0x76; 32]);
+    let mut chain = aegis_chain::Chain::initialize(&source_home, &genesis, &state).unwrap();
+    chain.mine(Vec::new(), chain.state().fee_sink()).unwrap();
+    bootstrap(&source_home, &follower_home).unwrap();
+    std::fs::create_dir(follower_home.join("state.bin.tmp")).unwrap();
+    let source = start(&source_home).await;
+    let follower = start(&follower_home).await;
+    pin_both(&source, &follower).await;
+    wait_status(&follower, |s| !s.storage_ready && s.paused && s.peers == 0).await;
+    let failed = status_of(&follower).await;
+    assert_eq!(failed.height, 0);
+    assert_eq!(failed.invalid_blocks, 0);
+    assert_eq!(failed.peer_violations, 0);
+    assert_eq!(failed.sync_state, "storage_fault");
+    stop(follower).await;
+    std::fs::remove_dir(follower_home.join("state.bin.tmp")).unwrap();
+    let follower = start(&follower_home).await;
+    pin_both(&source, &follower).await;
+    wait_status(&follower, |s| s.height == 1 && s.synced && s.storage_ready).await;
+    assert_eq!(status_of(&follower).await.invalid_blocks, 0);
+    stop(follower).await;
+    stop(source).await;
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

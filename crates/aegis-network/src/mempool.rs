@@ -21,6 +21,7 @@ pub const MAX_PENDING_PER_ACCOUNT: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reject {
+    StorageUnavailable,
     Invalid,
     Duplicate,
     Full,

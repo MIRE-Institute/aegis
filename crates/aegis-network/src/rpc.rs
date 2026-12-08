@@ -18,6 +18,7 @@ use crate::NetError;
 
 #[derive(Serialize)]
 struct StatusBody {
+    storage_ready: bool,
     build_revision: &'static str,
     height: u64,
     tip: String,
@@ -91,30 +92,44 @@ pub fn admin_router(hub: Arc<Hub>) -> Router {
         .with_state(hub)
 }
 
-async fn health(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
+async fn health(State(hub): State<Arc<Hub>>) -> Result<(StatusCode, String), StatusCode> {
     if !hub.allow_public() {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let view = hub.status().await;
-    Ok(format!(
-        "{{\"ok\":true,\"height\":{},\"synced\":{},\"sync_state\":\"{}\"}}\n",
+    Ok((
+        if view.storage_ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        format!(
+        "{{\"ok\":{},\"storage_ready\":{},\"height\":{},\"synced\":{},\"sync_state\":\"{}\"}}\n",
+        view.storage_ready,
+        view.storage_ready,
         view.height,
         view.synced,
         view.sync_state.as_str()
+    ),
     ))
 }
 
 async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
     let view = hub.status().await;
     let synced = u8::from(view.synced);
+    let storage_ready = u8::from(view.storage_ready);
     let sync_code = match view.sync_state {
+        crate::node::SyncState::StorageFault => 3,
         crate::node::SyncState::Isolated => 0,
         crate::node::SyncState::CatchingUp => 1,
         crate::node::SyncState::Synchronized => 2,
     };
     let paused = u8::from(view.paused);
     Ok(format!(
-        "# HELP aegis_chain_height Canonical chain height.\n\
+        "# HELP aegis_storage_ready 0 after uncertain persistence; restart required.\n\
+         # TYPE aegis_storage_ready gauge\n\
+         aegis_storage_ready {storage_ready}\n\
+         # HELP aegis_chain_height Last acknowledged in-memory chain height.\n\
          # TYPE aegis_chain_height gauge\n\
          aegis_chain_height {height}\n\
          # HELP aegis_peers Connected peers.\n\
@@ -123,7 +138,7 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
          # HELP aegis_synced 1 when a peer is connected and none advertises a better tip.\n\
          # TYPE aegis_synced gauge\n\
          aegis_synced {synced}\n\
-         # HELP aegis_sync_state 0 isolated, 1 catching_up, 2 synchronized.\n\
+         # HELP aegis_sync_state 0 isolated, 1 catching_up, 2 synchronized, 3 storage_fault.\n\
          # TYPE aegis_sync_state gauge\n\
          aegis_sync_state {sync_code}\n\
          # HELP aegis_paused 1 when the process is not dialing.\n\
@@ -209,6 +224,7 @@ async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusC
     }
     let view = hub.status().await;
     Ok(Json(StatusBody {
+        storage_ready: view.storage_ready,
         build_revision: option_env!("AEGIS_BUILD_COMMIT").unwrap_or("unrecorded"),
         height: view.height,
         tip: view.tip,
@@ -251,7 +267,11 @@ async fn block(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let id = parse_peer_id(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let Some((height, previous, time)) = hub.block(id).await else {
+    let Some((height, previous, time)) = hub
+        .block(id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    else {
         return Err(StatusCode::NOT_FOUND);
     };
     Ok(Json(BlockBody {
@@ -269,7 +289,11 @@ async fn account(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let id = parse_peer_id(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let Some((balance, nonce)) = hub.account(id).await else {
+    let Some((balance, nonce)) = hub
+        .account(id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    else {
         return Err(StatusCode::NOT_FOUND);
     };
     Ok(Json(AccountBody {
@@ -288,6 +312,7 @@ async fn submit_tx(
     match hub.submit_tx(&body).await {
         Ok(id) => Ok((StatusCode::OK, format!("accepted {id}\n"))),
         Err(crate::mempool::Reject::Full) => Err(StatusCode::TOO_MANY_REQUESTS),
+        Err(crate::mempool::Reject::StorageUnavailable) => Err(StatusCode::SERVICE_UNAVAILABLE),
         Err(_) => Ok((StatusCode::UNPROCESSABLE_ENTITY, "rejected\n".to_string())),
     }
 }
@@ -296,12 +321,15 @@ async fn mine(
     State(hub): State<Arc<Hub>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<String, StatusCode> {
+) -> Result<(StatusCode, String), StatusCode> {
     authorize(&hub, &headers)?;
     let request = parse_mine(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     match hub.mine_with(request).await {
-        Ok(text) => Ok(text),
-        Err(err) => Ok(format!("error: {err}\n")),
+        Ok(text) => Ok((StatusCode::OK, text)),
+        Err(NetError::Chain(err)) if err.is_storage_failure() => {
+            Ok((StatusCode::SERVICE_UNAVAILABLE, format!("error: {err}\n")))
+        }
+        Err(err) => Ok((StatusCode::OK, format!("error: {err}\n"))),
     }
 }
 
@@ -372,7 +400,9 @@ async fn resume(
     headers: HeaderMap,
 ) -> Result<&'static str, StatusCode> {
     authorize(&hub, &headers)?;
-    hub.set_paused(false).await;
+    if !hub.set_paused(false).await {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     Ok("resumed\n")
 }
 

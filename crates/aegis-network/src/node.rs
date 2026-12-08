@@ -89,6 +89,8 @@ pub struct MineRequest {
 /// What this process can honestly say about the rest of the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncState {
+    /// Local persistence is uncertain; a verified restart is required.
+    StorageFault,
     /// No authenticated peer is connected.
     Isolated,
     /// A connected peer advertises a better tip.
@@ -100,6 +102,7 @@ pub enum SyncState {
 impl SyncState {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::StorageFault => "storage_fault",
             Self::Isolated => "isolated",
             Self::CatchingUp => "catching_up",
             Self::Synchronized => "synchronized",
@@ -108,6 +111,7 @@ impl SyncState {
 }
 
 pub struct Status {
+    pub storage_ready: bool,
     pub height: u64,
     pub tip: String,
     pub work: String,
@@ -220,6 +224,7 @@ pub struct Hub {
     pause: watch::Sender<bool>,
     pause_rx: watch::Receiver<bool>,
     mining: AtomicBool,
+    storage_fault: AtomicBool,
     mine_interval: Duration,
     stats: std::sync::Mutex<Counters>,
     identity: Identity,
@@ -348,6 +353,7 @@ pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
         pause,
         pause_rx,
         mining: AtomicBool::new(cfg.mine),
+        storage_fault: AtomicBool::new(false),
         mine_interval: cfg.mine_interval,
         stats: std::sync::Mutex::new(Counters::default()),
         identity,
@@ -475,7 +481,9 @@ impl Hub {
             .connected
             .values()
             .any(|peer| chain.prefers(peer.work, peer.tip));
-        let sync_state = if paused || connected == 0 {
+        let sync_state = if !chain.storage_ready() {
+            SyncState::StorageFault
+        } else if paused || connected == 0 {
             SyncState::Isolated
         } else if ahead {
             SyncState::CatchingUp
@@ -486,6 +494,7 @@ impl Hub {
         let protocol_violations = stats.malformed_frames.saturating_add(peer_violations);
         let admission = self.admission.snapshot();
         Status {
+            storage_ready: chain.storage_ready(),
             height: chain.height(),
             tip: chain.tip_id().to_string(),
             work: hex_encode(&chain.work_bytes()),
@@ -523,21 +532,37 @@ impl Hub {
         }
     }
 
-    pub async fn block(&self, id: HashPair) -> Option<(u64, HashPair, u64)> {
-        let chain = self.chain.lock().await;
-        let bytes = chain.block_bytes(id)?;
-        let header = aegis_chain::header_view(&bytes)?;
-        Some((header.0, header.1, header.2))
+    pub fn storage_ready(&self) -> bool {
+        !self.storage_fault.load(AtomicOrdering::Acquire)
     }
 
-    pub async fn account(&self, id: HashPair) -> Option<(u128, u64)> {
+    pub async fn block(&self, id: HashPair) -> Result<Option<(u64, HashPair, u64)>, NetError> {
         let chain = self.chain.lock().await;
-        let account = chain.state().account(id).ok()?;
-        Some((account.balance().atomic(), account.nonce()))
+        if !chain.storage_ready() {
+            return Err(ChainError::StorageUnavailable.into());
+        }
+        Ok(chain
+            .block_bytes(id)
+            .and_then(|bytes| aegis_chain::header_view(&bytes)))
+    }
+
+    pub async fn account(&self, id: HashPair) -> Result<Option<(u128, u64)>, NetError> {
+        let chain = self.chain.lock().await;
+        if !chain.storage_ready() {
+            return Err(ChainError::StorageUnavailable.into());
+        }
+        Ok(chain
+            .state()
+            .account(id)
+            .ok()
+            .map(|a| (a.balance().atomic(), a.nonce())))
     }
 
     pub async fn submit_tx(&self, bytes: &[u8]) -> Result<HashPair, Reject> {
         let chain = self.chain.lock().await;
+        if !chain.storage_ready() {
+            return Err(Reject::StorageUnavailable);
+        }
         let mut pool = self.pool.lock().await;
         let id = pool.admit(chain.state(), bytes)?;
         let _ = pool.store(&self.home);
@@ -554,10 +579,13 @@ impl Hub {
     pub async fn mine_with(&self, request: MineRequest) -> Result<String, NetError> {
         let (text, restored) = {
             let mut chain = self.chain.lock().await;
+            if !chain.storage_ready() {
+                return Err(ChainError::StorageUnavailable.into());
+            }
             let mut pool = self.pool.lock().await;
             let _ = pool.reload(&self.home, chain.state());
             let parent = request.parent.unwrap_or_else(|| chain.tip_id());
-            if parent != chain.genesis_id() && chain.block_bytes(parent).is_none() {
+            if parent != chain.genesis_id() && !chain.has_block(parent) {
                 return Err(NetError::Msg("unknown parent"));
             }
             let timestamp = match request.timestamp {
@@ -572,7 +600,17 @@ impl Hub {
             let sink = chain.state().fee_sink();
             let before = chain.canonical_ids().to_vec();
             let outcome =
-                chain.mine_on(parent, timestamp, sink, txs.clone(), request.nonce_start)?;
+                match chain.mine_on(parent, timestamp, sink, txs.clone(), request.nonce_start) {
+                    Ok(outcome) => outcome,
+                    Err(err) if err.is_storage_failure() => {
+                        tracing::error!(%err,"local mining persistence failed; restart required");
+                        drop(pool);
+                        drop(chain);
+                        self.halt_storage().await;
+                        return Err(err.into());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
             pool.remove(&txs);
             let restored = reconcile_pool(&mut pool, &chain, &before);
             let _ = pool.store(&self.home);
@@ -606,14 +644,26 @@ impl Hub {
         self.dial_notify.notify_one();
     }
 
-    pub async fn set_paused(&self, paused: bool) {
+    async fn halt_storage(&self) {
+        self.storage_fault.store(true, AtomicOrdering::Release);
+        self.mining.store(false, AtomicOrdering::Relaxed);
+        self.set_paused(true).await;
+    }
+
+    pub async fn set_paused(&self, paused: bool) -> bool {
+        let chain = self.chain.lock().await;
+        if !paused && !chain.storage_ready() {
+            return false;
+        }
         let _ = self.pause.send(paused);
+        drop(chain);
         if paused {
             let mut peers = self.peers.lock().await;
             peers.connected.clear();
         } else {
             self.dial_notify.notify_one();
         }
+        true
     }
 
     pub async fn add_seed(&self, seed: Seed, dial: bool) -> Result<(), NetError> {
@@ -993,6 +1043,10 @@ where
             release_unkept(&mut stream).await;
             return Ok(());
         }
+        if *hub.pause_rx.borrow() || !hub.storage_ready() {
+            release_unkept(&mut stream).await;
+            return Ok(());
+        }
         let already = hub.peers.lock().await.connected.contains_key(&peer_id);
         if already {
             release_unkept(&mut stream).await;
@@ -1064,6 +1118,9 @@ where
     inventory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut inventory_cursor = None;
     let result = loop {
+        if *pause.borrow() || *shutdown.borrow() || !hub.storage_ready() {
+            break Ok(());
+        }
         if let Some(since) = fetch.waiting {
             if since.elapsed() > Duration::from_secs(15) {
                 // A slow honest peer during genesis catch-up hits this timer.
@@ -1217,6 +1274,9 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
         announce: false,
         ban: false,
     };
+    if !hub.storage_ready() {
+        return handled;
+    }
     match message {
         Message::Hello(hello) => {
             remember_tip(hub, peer_id, hello.height, hello.work, hello.tip).await;
@@ -1255,6 +1315,7 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
             if fetch.expect_blocks == 0 {
                 fetch.waiting = None;
             }
+            let mut storage_failed = false;
             let outcome = {
                 let mut chain = hub.chain.lock().await;
                 let mut pool = hub.pool.lock().await;
@@ -1267,6 +1328,11 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
                     }
                     Err(ChainError::Future) => None,
                     Err(ChainError::Consensus("duplicate block")) => None,
+                    Err(err) if err.is_storage_failure() => {
+                        tracing::error!(%err,"local block persistence failed; restart required");
+                        storage_failed = true;
+                        None
+                    }
                     Err(_) => {
                         drop(pool);
                         drop(chain);
@@ -1277,6 +1343,10 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
                     }
                 }
             };
+            if storage_failed {
+                hub.halt_storage().await;
+                return handled;
+            }
             if handled.ban {
                 handled.ban = penalize(hub, peer_id, 20).await;
             } else if outcome.is_some() {
@@ -1327,6 +1397,9 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
         Message::Tx(bytes) => {
             let admitted = {
                 let chain = hub.chain.lock().await;
+                if !chain.storage_ready() {
+                    return handled;
+                }
                 let mut pool = hub.pool.lock().await;
                 pool.admit(chain.state(), &bytes)
             };
@@ -1388,9 +1461,8 @@ async fn accept_headers(
             }
         }
         let follows_batch = previous_id == Some(meta.previous);
-        let known = follows_batch
-            || meta.previous == chain.genesis_id()
-            || chain.block_bytes(meta.previous).is_some();
+        let known =
+            follows_batch || meta.previous == chain.genesis_id() || chain.has_block(meta.previous);
         previous_id = Some(meta.id);
         if !known {
             drop(chain);
@@ -1404,7 +1476,9 @@ async fn accept_headers(
             }
             return Ok(out);
         }
-        if chain.block_bytes(meta.id).is_none() && fetch.queued.len() < MAX_QUEUED_BLOCKS {
+        if (!chain.has_block(meta.id) || chain.needs_revalidation(meta.id))
+            && fetch.queued.len() < MAX_QUEUED_BLOCKS
+        {
             fetch.queued.push_back(meta.id);
         }
     }
@@ -1452,7 +1526,7 @@ async fn consider_sync(
     if !chain.prefers(Work::from_bytes(work), tip) {
         return Vec::new();
     }
-    if chain.block_bytes(tip).is_some() {
+    if chain.has_block(tip) && !chain.needs_revalidation(tip) {
         return Vec::new();
     }
     fetch.rounds += 1;
