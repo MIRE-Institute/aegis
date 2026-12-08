@@ -31,6 +31,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
 - [Canonical receipt validation](CANONICAL_RECEIPT_VALIDATION.md): checkpoint-scoped
   exact signed-transaction inclusion, nonce conflicts, bounded side observations,
   reorganization/restart behavior and unavailable-storage gates.
+- [Durable pending admission validation](DURABLE_PENDING_ADMISSION_VALIDATION.md):
+  flushed atomic queue publication before acknowledgement, uncertain-write
+  quarantine, restart reconciliation and versioned-queue migration limits.
 
 ## Provenance after historical sanitization
 

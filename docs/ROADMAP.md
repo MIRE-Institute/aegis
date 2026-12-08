@@ -10,8 +10,8 @@ Automatic administrative-partition reconnection, explicit isolated sync status,
 structured violation reasons, a 2,000-block synchronization regression and
 header-request deadlines are implemented. Per-session request and outbound-byte
 pacing is specified in [ADR 0014](adr/0014-peer-serving-budgets.md).
-The complete 98-test release suite passes on Windows x86-64 and Linux ARM64 at
-`babcef1`; the latter was run on a laboratory Pi. Physical network tests must
+The complete 106-test release suite passes on Windows x86-64 and Linux ARM64 at
+`36874fb`; the latter was run on a laboratory Pi. Physical network tests must
 verify the resulting build without requiring a manual recovery restart.
 
 ## Handshake admission (AEG-NET-001)
@@ -76,11 +76,20 @@ indexes switch only after successful persistence and rebuild from the selected
 checkpoint. Responses carry their checkpoint, bounded side observations and
 explicitly unestablished finality. See [ADR 0019](adr/0019-canonical-transaction-receipts.md)
 and the [receipt validation report](research/CANONICAL_RECEIPT_VALIDATION.md).
-Complete suites pass 98 tests on each platform.
+That milestone passed 98 tests on each platform.
 
-Next, review durable pool admission and error acknowledgement. Expand read/metadata
-fault coverage and keep platform guarantees explicit before authorized disposable
-device-level power-loss experiments.
+Pending admission now uses flushed atomic snapshots before acknowledgement or
+gossip. Save errors quarantine the queue, and restart reconciles stale entries
+before listeners start. Full candidate queues must replay in subject/nonce order;
+unsupported pending dependencies are rejected before acknowledgement. Legacy
+queues migrate to a checksummed envelope with explicit rollback compatibility
+limits. See [ADR 0020](adr/0020-durable-pending-admission.md) and the
+[durable-admission report](research/DURABLE_PENDING_ADMISSION_VALIDATION.md).
+Complete suites pass 106 tests on each platform.
+
+Next, measure larger-queue admission latency and resources, and expand
+read/metadata fault coverage. Keep platform guarantees explicit before authorized
+disposable device-level power-loss experiments.
 Process termination tests do not prove power-loss durability. Multi-hour and
 near-capacity loads, WAN behavior, fairness under churn and maximum sustainable
 signing remain open.

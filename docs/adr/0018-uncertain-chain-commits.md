@@ -42,6 +42,10 @@ without trusting its mere presence on disk.
 
 ## Transaction retry contract
 
+Update: [ADR 0020](0020-durable-pending-admission.md) subsequently adds flushed
+pending admission. The original paragraph below describes this milestone's
+earlier contract; original-byte retry and receipt requirements still apply.
+
 An accepted `/tx` response is pending admission, not confirmation or a promise of
 durable queue storage. Preserve the original intent and signed bytes after an
 uncertain mining result. After a verified restart, an uncommitted pending copy

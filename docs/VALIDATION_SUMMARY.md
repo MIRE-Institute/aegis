@@ -249,6 +249,43 @@ synced with one peer, and advanced to 8,495; an independent check observed 8,496
 Both new lookup routes passed read-only smoke checks. The consistent private
 backup and rollback image remain retained; no live faults or data rollback occurred.
 
+## Durable pending admission: 2026-12-08
+
+Implementation `36874fb0622cebcb76157ab614cee548b5b26d74` passed the complete
+locked release workspace suite on Windows x86-64 and Linux ARM64: **106 Rust tests
+each, zero failed, ignored or filtered**. Four Python checks passed per platform;
+Windows formatting, shared-fixture formatting and strict all-target Clippy passed.
+
+Successful RPC/peer admission now follows atomic OS-flushed queue publication.
+Write errors remove the tentative admission from active memory, halt activity
+and report uncertain storage without blaming peers. Restart revalidates and
+republishes the queue before listening. A block can already be canonical when
+queue cleanup fails; receipt lookup after verified reopen resolves that result.
+Offline pending CLI admission shares validation/quotas and the snapshot writer;
+the node must be stopped before another process mutates its home.
+
+A signed regression reproduced acceptance of an unreplayable cross-account
+dependency. Full ordered-queue validation now rejects it before persistence.
+Tests also retain both reversed legacy nonce frames, check pre/post-publication
+errors and corrupt-read latching, and compose real RPC/peer I/O failures with
+restart. The new snapshot matrix covers 26 Windows/34 Unix error cases; three
+children are killed after acknowledged snapshot writes. These do not prove
+physical power-loss durability or Windows directory-entry persistence.
+
+The versioned queue envelope has explicit legacy-erasure and old-binary rollback
+limits. See [ADR 0020](adr/0020-durable-pending-admission.md) and the
+[public report](research/DURABLE_PENDING_ADMISSION_VALIDATION.md) for the exact
+contract, artifact hashes, reproduction and controlled rollout. Large-queue
+latency/resources, broader read/metadata faults and journal/group-commit designs
+remain open; no consensus or monetary rule changed.
+
+The Pi's old/new read-only checkpoint output matched at height 8,781. The verified
+replacement preserved identity/configuration hashes and reached height 8,802,
+storage ready and synced with one peer and zero invalid-block/peer-violation
+counters. An independent reader verified the migrated empty queue envelope and
+checksum; receipt routes passed smoke checks. The consistent backup and previous
+image remain private, with a guard against unsafe nonempty-queue downgrade.
+
 ## Remaining work
 
 Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource

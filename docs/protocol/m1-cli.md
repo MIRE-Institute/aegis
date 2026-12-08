@@ -24,6 +24,15 @@ aegis --home "$H" chain mine --blocks 1440
 
 Account and transfer commands mine one block after the transaction passes a precheck at the next height. `--no-mine` puts the transaction in `pool.bin` and does not mine. `--no-submit` writes a signed transaction and does neither. `tx submit` checks the transaction and pools it; it does not mine, which is why a replay of an already mined transaction is rejected and does not produce a block.
 
+Pending CLI admission shares the network pool's validation, quotas and atomic,
+OS-flushed snapshot writer. Duplicate and conflicting queued transactions are
+rejected. Stop the network process before mutating its home with the CLI; there
+is no cross-process writer lock. A queue-write error may follow publication:
+preserve the signed bytes and reopen/inspect before retrying. Queue files now
+use a versioned checksum envelope that older binaries cannot read. See
+[ADR 0020](../adr/0020-durable-pending-admission.md) for migration, retry and
+platform durability limits.
+
 `--omit-family slh` builds a transaction signed only by ML-DSA. The precheck rejects it before a block is mined. `chain mine` prints that the devnet target is the maximum. That is not hashpower security and not finality. A reorg deeper than 100 blocks prints a warning and does not change fork choice.
 
 Recovery finalization is checked against the height the command sees. After initiation is mined at height H, the unlock is H+1440. `chain mine --blocks 1439` leaves height H+1439, and finalize is rejected before it can mine. One more block reaches H+1440, and finalize then mines.

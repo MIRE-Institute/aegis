@@ -229,10 +229,21 @@ canonical nonce conflicts. `GET /account/<id>/nonce/<nonce>` identifies the
 canonical spender and local pending candidate for that slot. Both return a
 checkpoint and explicitly leave finality unestablished. Preserve original signed
 bytes after uncertain results; compare both exact and intent IDs. Unknown is not
-proof of rejection, and an accepted submission does not promise durable pool
-storage. See [the receipt contract](adr/0019-canonical-transaction-receipts.md).
+proof of rejection. Successful submission now follows an OS-flushed atomic queue
+snapshot, subject to [the platform and retry contract](adr/0020-durable-pending-admission.md).
+It does not promise finality or permanent retention. See also
+[the receipt contract](adr/0019-canonical-transaction-receipts.md).
 Valid receipt requests return 503 while storage is unavailable after a failed
 save; restart and verify storage before retrying.
+
+Queue write failures also return 503, halt mining/peer activity and latch storage
+unavailable. A block can already be canonical when its subsequent queue cleanup
+fails; do not infer rejection from that error. Preserve original signed bytes,
+repair/restart, then query receipts before deciding how to retry. Startup validates
+and republishes pending entries before listening. Legacy queues are migrated to
+a checksummed envelope; older binaries cannot read it. Preserve the current home
+and use a queue-aware recovery binary rather than downgrading a nonempty queue
+or restoring older data. Stop the node before a CLI command mutates the same home.
 
 Logs go to stderr. `log_json=true` or `AEGIS_LOG=json` selects JSON lines. `RUST_LOG` selects the tracing filter. The default filter is `info`.
 

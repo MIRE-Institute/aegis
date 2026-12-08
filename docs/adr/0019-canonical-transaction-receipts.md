@@ -73,6 +73,11 @@ large-history resource measurements and proof APIs remain separate work.
 
 ## Client contract and limits
 
+Update: [ADR 0020](0020-durable-pending-admission.md) subsequently adds flushed
+pending admission. The lookup itself is still a current local observation, and
+does not prove that a particular client previously received an acknowledgement.
+The paragraph below records the contract at this receipt milestone.
+
 Keep original signed bytes after an uncertain response. Reopen/verify storage,
 query exact ID and subject/nonce at a checkpoint, and handle reorganizations.
 Compare checkpoint tips before combining separate requests. These endpoints
