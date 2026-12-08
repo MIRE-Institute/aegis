@@ -23,10 +23,71 @@ The script prints `sha256sum` of `target/release/aegis`. Copy that binary to eac
 The container image is `deploy/testnet/Dockerfile`. The runtime user is uid 10001, not root. The image stops on SIGTERM.
 
 ```sh
-docker build -f deploy/testnet/Dockerfile -t aegis-testnet .
+docker build --build-arg AEGIS_BUILD_COMMIT="$(git rev-parse HEAD)" \
+  -f deploy/testnet/Dockerfile -t aegis-testnet .
 ```
 
+The build uses the repository's Rust 1.100.1 toolchain. `/status` reports
+`build_revision`, and the image carries the same OCI revision label. These are
+operator-supplied provenance fields; verify artifact checksums as well.
+
 On a Linux host without Docker, install a systemd unit from `deploy/testnet/aegis.service`. Create the system user and the config directory, then install the example `deploy/testnet/node.conf` as `/etc/aegis/node.conf`. `StateDirectory=aegis` keeps the ledger in `/var/lib/aegis`. The unit restarts on failure and sends SIGTERM, which the process handles.
+
+## Upgrade an existing node
+
+Validate the exact release on the target architecture before replacing the live
+process. Use disposable homes for tests and workloads. Record the old image ID,
+new binary checksum, runtime UID, volume mounts, configuration and current status.
+
+1. Keep the previous image under a rollback tag. Preserve the old source and
+   Compose/configuration files in a private backup directory.
+2. Stop only the intended node gracefully. Back up its entire home while stopped,
+   including genesis, snapshots, blocks, state, pool, pins, seeds, transport
+   identity and RPC token. Protect the backup as secret material.
+3. Open the stopped home read-only with both old and new binaries and compare
+   chain status. Confirm the same checkpoint before starting the new process.
+   Check transport identity, pins, seeds and token by private hashes; never paste
+   their contents into reports.
+4. Start the tested image with the original home, runtime UID and configuration.
+   Preserve any explicit deployment UID override so existing permissions work.
+   With Compose, use the intended service and `up -d --no-build --no-deps
+   --pull never`; do not recreate unrelated services.
+5. Verify the expected revision, health, peer reconnection, synchronization,
+   checkpoint continuity and subsequent normal block progress. Retain the old
+   image and consistent backup until the upgrade has been observed.
+
+If startup fails, stop the new process and restart the previous image using the
+preserved configuration. Do not automatically restore an older ledger over newer
+blocks. A data restore requires a separate decision about the missing interval.
+Do not reinitialize genesis or regenerate identities during an upgrade.
+
+## Disposable signed workload
+
+Build both normal release binaries with a recorded source revision. The helper
+generates real dual-family signatures; signing can take several minutes.
+
+```sh
+export AEGIS_BUILD_COMMIT="$(git rev-parse HEAD)"
+cargo build --release --locked -p aegis-node --bins
+python3 -m unittest discover -s scripts -p test_network_workload.py
+python3 scripts/network-workload.py \
+  --node-bin target/release/aegis \
+  --fixture-bin target/release/workload-fixture \
+  --revision "$AEGIS_BUILD_COMMIT" \
+  --output private/workload-run
+```
+
+The output directory must be new. It holds private disposable node homes, logs,
+resource samples and `result.json`. The default workload submits 32 queued
+transfers, checks the per-account quota, then mines eight transfers at eight-second
+intervals while a follower is paused. It resumes that follower and joins a fresh
+genesis-only node. All processes and peer proxies bind to loopback. The driver
+cleans up only processes it starts. Python 3.11 or later is required.
+
+This bounded baseline measures signing separately from submission and mining.
+Its paced rate is configured, not maximum capacity. TLS byte counters exclude
+HTTP and TCP/IP headers; disk growth is logical file size, not device writes.
+See the public research reports for sample counts and platform-specific limits.
 
 ## Genesis
 

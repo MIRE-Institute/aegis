@@ -16,6 +16,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
   silent-source load, honest reconnect and reservation lifetime regressions.
 - [Recovery fault-matrix validation](RECOVERY_FAULT_MATRIX_VALIDATION.md): targeted
   recovery authorization and replacement-key proof checks under family compromise.
+- [Signed network workload validation](SIGNED_NETWORK_WORKLOAD_VALIDATION.md):
+  reproducible dual-family signing, bounded queues, paced mining, resources and
+  catch-up measurements, plus controlled laboratory upgrade evidence.
 
 ## Provenance after historical sanitization
 

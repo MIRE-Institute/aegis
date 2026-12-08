@@ -117,13 +117,39 @@ state and its commitment.
 See the [public report](research/RECOVERY_FAULT_MATRIX_VALIDATION.md) for the
 model, production-path checks and limitations. Production rules are unchanged.
 CI now uses the complete locked release suite to accommodate real SLH-DSA
-signing; no tests were filtered or ignored. No Linux result is asserted here.
+signing; no tests were filtered or ignored. That milestone recorded no Linux
+result; subsequent ARM64 revalidation is below.
+
+## Signed workload and ARM64 revalidation: 2026-12-07
+
+Implementation `70e4c4fbe031add506f85eeddce0f7f1fbc07b83` passed the complete
+locked release workspace suite on Windows x86-64 and Linux ARM64: **85 Rust tests
+on each platform, zero failed, ignored or filtered**. Both platforms passed the
+two stdlib Python workload-driver checks. Windows workspace/shared-fixture
+formatting and strict all-target Clippy passed.
+
+The signed workload uses ordinary dual-family signatures, disposable loopback
+nodes and explicit quota/rejection/catch-up assertions. The
+[public report](research/SIGNED_NETWORK_WORKLOAD_VALIDATION.md) records exact
+source/artifact provenance, timings, resource observations, validation-discovered
+gossip and process-harness repairs, and limitations. Periodic bounded inventory
+now repairs missed pending-transaction announcements after catch-up; see
+[ADR 0016](adr/0016-mempool-inventory-refresh.md).
+
+Both platforms passed a 40-transfer workload, including the 32-transaction
+per-account queue/quota probe, eight paced transfers, rejection cases and two
+catch-up paths. These bounded trials are not maximum-capacity or long-soak
+measurements. The live laboratory Pi was then upgraded with a consistent backup,
+identical old/new read-only checkpoint, unchanged identity/configuration hashes,
+peer reconnection and observed progress beyond the stopped checkpoint. Its
+previous image and private backups remain available for rollback.
 
 ## Remaining work
 
 Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource
-budgets, broader adversarial inputs and state-machine fuzzing, Linux and physical-network revalidation, sustained
-signed workloads and power-loss durability remain open. The active protocol uses
+budgets, broader adversarial inputs and state-machine fuzzing, additional physical-network
+revalidation, longer multi-account signed workloads and power-loss durability
+remain open. The active protocol uses
 two required signature families with no single-family fallback. Family
 independence remains an assumption. Timer-paced maximum-target mining does not
 establish hashpower security or transaction finality. These tests are engineering

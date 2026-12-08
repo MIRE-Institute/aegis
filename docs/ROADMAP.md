@@ -10,9 +10,9 @@ Automatic administrative-partition reconnection, explicit isolated sync status,
 structured violation reasons, a 2,000-block synchronization regression and
 header-request deadlines are implemented. Per-session request and outbound-byte
 pacing is specified in [ADR 0014](adr/0014-peer-serving-budgets.md).
-Windows release regressions provide local evidence. Linux validation was reported
-as running by the operator; its result has not yet been recorded here. Physical
-network tests must verify the resulting build without requiring a manual restart.
+The complete 85-test release suite passes on Windows x86-64 and Linux ARM64 at
+`70e4c4f`; the latter was run on a laboratory Pi. Physical network tests must
+verify the resulting build without requiring a manual recovery restart.
 
 ## Handshake admission (AEG-NET-001)
 
@@ -36,14 +36,23 @@ remains private to unit-test builds. Family independence, formal analysis,
 adversarial input diversity and independent review remain open; this finite
 matrix is not a comprehensive proof.
 
-## Next: persistence and sustained workloads
+## Signed workload baseline and next persistence work
 
-Measure signed-transaction throughput, signing/verification latency, CPU, memory,
-disk growth, bandwidth, mempool behavior and catch-up under sustained load.
-Record exact commits, hardware, compiler, configuration and sample counts.
-Validate Windows and Linux builds. Evaluate safe storage abstractions and
-authorized disposable crash/power-loss experiments; do not imply that process
-termination tests prove power-loss durability.
+The [signed workload driver](../scripts/network-workload.py) now separates real
+dual-family signing and ledger application from queued submission, mining,
+resource sampling and follower catch-up. It probes the per-account quota and
+invalid inputs using disposable loopback nodes. Bounded periodic pool inventory
+repairs missed announcements after chain catch-up; see
+[ADR 0016](adr/0016-mempool-inventory-refresh.md). The
+[measurement report](research/SIGNED_NETWORK_WORKLOAD_VALIDATION.md) records
+platform evidence and the limits of this small baseline.
+
+Next, extend to a longer multi-account soak with explicit resource stop conditions
+and aggregate pool/bandwidth pressure. Then evaluate storage abstractions and
+authorized disposable crash/power-loss experiments. Keep the platform flush and
+rename guarantees explicit; process termination tests do not prove power-loss
+durability. WAN behavior, fairness under churn and maximum sustainable signing
+remain unmeasured by the bounded baseline.
 
 ## Public research and operations
 
