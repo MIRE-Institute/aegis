@@ -187,7 +187,7 @@ class PeerProxy:
 
 
 class Node:
-    def __init__(self, executable, home, label, telemetry):
+    def __init__(self, executable, home, label, telemetry, *, startup_timeout=30):
         self.home, self.label = home, label
         self.log = open(home.parent / f"{label}.log", "w", encoding="utf-8")
         self.process = subprocess.Popen([str(executable), "--home", str(home), "net", "run",
@@ -201,7 +201,7 @@ class Node:
         self.reader = threading.Thread(target=self.read_lines, daemon=True)
         self.reader.start()
         found = {}
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + startup_timeout
         try:
             while len(found) < 3 and time.monotonic() < deadline:
                 try:

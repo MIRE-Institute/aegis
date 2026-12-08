@@ -90,6 +90,67 @@ async fn stop(node: Running) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn storage_read_metadata_failure_quarantines_and_reopens_without_losing_pending() {
+    let root = std::env::temp_dir().join(format!("aegis-read-metadata-rpc-{}", std::process::id()));
+    let home = root.join("node");
+    let f = retry_fixture::fixture();
+    aegis_chain::Chain::initialize(&home, &f.genesis, &f.state).unwrap();
+    let node = start(&home).await;
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        200
+    );
+    std::fs::rename(home.join("state.bin"), home.join("saved-state.bin")).unwrap();
+    std::fs::create_dir(home.join("state.bin")).unwrap();
+    assert_eq!(
+        raw_rpc(&node, "POST", "/admin/mine", b"", true).await.0,
+        503
+    );
+    let failed = status_of(&node).await;
+    assert!(!failed.storage_ready && failed.paused);
+    assert_eq!(failed.height, 0);
+    assert_eq!(failed.mempool_txs, 1);
+    assert_eq!(failed.invalid_blocks, 0);
+    assert_eq!(failed.peer_violations, 0);
+    std::fs::remove_dir(home.join("state.bin")).unwrap();
+    std::fs::rename(home.join("saved-state.bin"), home.join("state.bin")).unwrap();
+    assert_eq!(
+        raw_rpc(&node, "POST", "/admin/resume", b"", true).await.0,
+        503
+    );
+    stop(node).await;
+    let node = start(&home).await;
+    assert!(status_of(&node).await.storage_ready);
+    assert_eq!(status_of(&node).await.mempool_txs, 1);
+    assert!(raw_rpc(&node, "POST", "/admin/mine", b"", true)
+        .await
+        .1
+        .starts_with("mined "));
+    let id = aegis_chain::transaction_identity(&f.transactions[0])
+        .unwrap()
+        .transaction_id;
+    let receipt = receipt_json(&node, &format!("/tx/{id}")).await;
+    assert_eq!(receipt["status"], "canonical");
+    assert_eq!(receipt["canonical"]["height"], 1);
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        422
+    );
+    stop(node).await;
+    let chain = aegis_chain::Chain::open(&home).unwrap();
+    assert_eq!(chain.state().account(f.sender).unwrap().nonce(), 1);
+    assert_eq!(
+        chain.state().account(f.recipient).unwrap().balance(),
+        Amount::new(1)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 async fn receipt_json(node: &Running, path: &str) -> serde_json::Value {
     let (code, body) = raw_rpc(node, "GET", path, b"", false).await;
     assert_eq!(code, 200, "{path}: {body}");

@@ -1,9 +1,12 @@
 //! Single-writer queue snapshots. Acknowledgement follows flushed publication.
-use super::{filesystem::OsFs, write_atomic_with, StoreError};
+use super::{
+    filesystem::{read_optional_with, OsFs, ReadFileSystem},
+    write_atomic_with, StoreError,
+};
 use aegis_codec::{Decoder, Encoder};
 use aegis_primitives::MAX_TX_BYTES;
 use sha2::{Digest, Sha384};
-use std::{fs::File, io::Read, path::Path};
+use std::path::Path;
 
 pub const MAX_PENDING_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_PENDING_TRANSACTIONS: usize = 16_384;
@@ -87,26 +90,24 @@ fn decode(bytes: &[u8]) -> Result<Vec<Vec<u8>>, StoreError> {
 /// Read only. A valid primary wins over leftover staging. Corrupt primaries and
 /// staging without a primary fail closed; no uncommitted candidate is adopted.
 pub fn load_pending(home: &Path) -> Result<Vec<Vec<u8>>, StoreError> {
-    let file = match File::open(home.join("pool.bin")) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(home.join("pool.bin.tmp")) {
-                Ok(_) => return Err(invalid()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(err) => return Err(err.into()),
-            }
+    load_with(&mut OsFs, home)
+}
+
+pub(super) fn load_with<F: ReadFileSystem>(
+    io: &mut F,
+    home: &Path,
+) -> Result<Vec<Vec<u8>>, StoreError> {
+    let Some(bytes) = read_optional_with(
+        io,
+        &home.join("pool.bin"),
+        Some(MAX_PENDING_BYTES + OVERHEAD),
+    )?
+    else {
+        if io.exists(&home.join("pool.bin.tmp"))? {
+            return Err(invalid());
         }
-        Err(err) => return Err(err.into()),
+        return Ok(Vec::new());
     };
-    if !file.metadata()?.is_file() {
-        return Err(invalid());
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_PENDING_BYTES + OVERHEAD + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_PENDING_BYTES + OVERHEAD {
-        return Err(invalid());
-    }
     decode(&bytes)
 }
 

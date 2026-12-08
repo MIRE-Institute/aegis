@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 mod filesystem;
 mod pending;
-use filesystem::{FileSystem, OsFs};
+use filesystem::{read_optional_with, FileSystem, OsFs, ReadFileSystem};
 pub use pending::{load_pending, save_pending, MAX_PENDING_BYTES, MAX_PENDING_TRANSACTIONS};
 
 use aegis_codec::{Decoder, Encoder};
@@ -123,28 +123,49 @@ pub struct Store {
 
 impl Store {
     pub fn create(dir: &Path, genesis: &[u8], state: &LedgerState) -> Result<Self, StoreError> {
+        Self::create_with(&mut OsFs, dir, genesis, state)
+    }
+
+    fn create_with<F: FileSystem + ReadFileSystem>(
+        io: &mut F,
+        dir: &Path,
+        genesis: &[u8],
+        state: &LedgerState,
+    ) -> Result<Self, StoreError> {
         fs::create_dir_all(dir)?;
         fs::create_dir_all(dir.join("vaults"))?;
-        if [STATE_FILE, TMP_FILE, BAK_FILE]
-            .iter()
-            .any(|name| dir.join(name).exists())
-        {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "state or recovery candidate already exists",
-            )));
+        for name in [STATE_FILE, TMP_FILE, BAK_FILE] {
+            if io.exists(&dir.join(name))? {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "state or recovery candidate already exists",
+                )));
+            }
         }
-        write_atomic(&dir.join(GENESIS_FILE), genesis)?;
+        write_atomic_with(
+            io,
+            &dir.join(GENESIS_FILE),
+            &dir.join("genesis.tmp"),
+            genesis,
+        )?;
         let store = Self {
             dir: dir.to_path_buf(),
         };
-        store.commit_tip(state, &Tip::genesis())?;
+        store.commit_with(io, state, &Tip::genesis(), CommitPhase::Published)?;
         Ok(store)
     }
 
     pub fn open(dir: &Path) -> Result<(Self, Vec<u8>, LedgerState, Tip), StoreError> {
-        let genesis = fs::read(dir.join(GENESIS_FILE))?;
-        let (state, tip) = load_committed(dir)?;
+        Self::open_with(&mut OsFs, dir)
+    }
+
+    fn open_with<F: ReadFileSystem>(
+        io: &mut F,
+        dir: &Path,
+    ) -> Result<(Self, Vec<u8>, LedgerState, Tip), StoreError> {
+        let genesis = read_optional_with(io, &dir.join(GENESIS_FILE), None)?
+            .ok_or(StoreError::Unrecoverable)?;
+        let (state, tip) = load_committed_with(io, dir)?;
         Ok((
             Self {
                 dir: dir.to_path_buf(),
@@ -175,7 +196,7 @@ impl Store {
         self.commit_with(&mut OsFs, state, tip, stop)
     }
 
-    fn commit_with<F: FileSystem>(
+    fn commit_with<F: FileSystem + ReadFileSystem>(
         &self,
         io: &mut F,
         state: &LedgerState,
@@ -195,7 +216,7 @@ impl Store {
         if stop == CommitPhase::AfterPayloadSync {
             return Ok(());
         }
-        if primary.exists() {
+        if io.exists(&primary)? {
             io.rename(&primary, &bak)?;
         }
         if stop == CommitPhase::AfterBackupRename {
@@ -210,29 +231,33 @@ impl Store {
 
     /// `open` remains read-only. Before reusing TMP or replacing BAK, protect
     /// whichever valid fallback `open` would return under the primary name.
-    fn protect_recovered_with<F: FileSystem>(&self, io: &mut F) -> Result<(), StoreError> {
+    fn protect_recovered_with<F: FileSystem + ReadFileSystem>(
+        &self,
+        io: &mut F,
+    ) -> Result<(), StoreError> {
         let primary = self.dir.join(STATE_FILE);
-        if fs::read(&primary)
-            .ok()
-            .is_some_and(|bytes| decode_committed(&bytes).is_ok())
+        let candidate = read_optional_with(io, &primary, None)?;
+        if candidate
+            .as_ref()
+            .is_some_and(|bytes| decode_committed(bytes).is_ok())
         {
             return Ok(());
         }
-        if ![STATE_FILE, TMP_FILE, BAK_FILE]
-            .iter()
-            .any(|name| self.dir.join(name).exists())
-        {
-            return Ok(()); // Initial creation has no prior committed state.
-        }
+        let mut seen = candidate.is_some();
         for name in [TMP_FILE, BAK_FILE] {
-            if let Ok(bytes) = fs::read(self.dir.join(name)) {
+            if let Some(bytes) = read_optional_with(io, &self.dir.join(name), None)? {
+                seen = true;
                 if decode_committed(&bytes).is_ok() {
                     // A separate staging name avoids truncating the sole valid TMP.
                     return write_atomic_with(io, &primary, &self.dir.join(REPAIR_FILE), &bytes);
                 }
             }
         }
-        Err(StoreError::Unrecoverable)
+        if seen {
+            Err(StoreError::Unrecoverable)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn write_blob(&self, dir: &str, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
@@ -242,43 +267,60 @@ impl Store {
     }
 
     pub fn read_blob(&self, dir: &str, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.dir.join(dir).join(name);
-        if !path.exists() {
-            return Ok(None);
-        }
-        Ok(Some(fs::read(path)?))
+        self.read_blob_with(&mut OsFs, dir, name)
+    }
+
+    fn read_blob_with<F: ReadFileSystem>(
+        &self,
+        io: &mut F,
+        dir: &str,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        read_optional_with(io, &self.dir.join(dir).join(name), None)
     }
 
     pub fn list_blobs(&self, dir: &str) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        self.list_blobs_with(&mut OsFs, dir)
+    }
+
+    fn list_blobs_with<F: ReadFileSystem>(
+        &self,
+        io: &mut F,
+        dir: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
         let folder = self.dir.join(dir);
-        if !folder.exists() {
-            return Ok(Vec::new());
-        }
         let mut out = Vec::new();
-        for entry in fs::read_dir(folder)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for path in io.list_files(&folder)? {
+            let name = path
+                .file_name()
+                .ok_or(StoreError::Unrecoverable)?
+                .to_string_lossy()
+                .into_owned();
             if name.ends_with(".tmp") {
                 continue;
             }
-            out.push((name, fs::read(entry.path())?));
+            // Disappearance after enumeration is an uncertain read, not a
+            // confirmed empty inventory. Refuse to silently omit that record.
+            let bytes = read_optional_with(io, &path, None)?.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "listed storage file disappeared",
+                )
+            })?;
+            out.push((name, bytes));
         }
         Ok(out)
     }
 }
 
-fn load_committed(dir: &Path) -> Result<(LedgerState, Tip), StoreError> {
+fn load_committed_with<F: ReadFileSystem>(
+    io: &mut F,
+    dir: &Path,
+) -> Result<(LedgerState, Tip), StoreError> {
     for name in [STATE_FILE, TMP_FILE, BAK_FILE] {
         let path = dir.join(name);
-        if !path.exists() {
+        let Some(bytes) = read_optional_with(io, &path, None)? else {
             continue;
-        }
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(_) => continue,
         };
         if let Ok(decoded) = decode_committed(&bytes) {
             return Ok(decoded);
@@ -413,6 +455,8 @@ fn create_payload(path: &Path) -> Result<File, StoreError> {
 mod fault_tests;
 #[cfg(test)]
 mod pending_tests;
+#[cfg(test)]
+mod read_fault_tests;
 
 #[cfg(test)]
 mod tests {

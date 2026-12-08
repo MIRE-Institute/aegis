@@ -28,6 +28,16 @@ use aegis_state::{LedgerState, StateError};
 use aegis_storage::{Store, StoreError, Tip};
 
 pub use block::HEADER_LEN;
+
+/// Space for length-prefixed user transactions after the exact fixed header,
+/// coinbase frame and transaction-count encoding for the current block format.
+pub fn block_transaction_budget() -> usize {
+    MAX_BLOCK_BYTES
+        - HEADER_LEN
+        - 4
+        - block::coinbase_bytes(0, &HashPair::from_bytes([0; 96]), 0, 0).len()
+        - 4
+}
 use block::{
     coinbase_bytes, coinbase_id, decode_body, encode_body, witness_root, Header, HEADER_VERSION,
 };

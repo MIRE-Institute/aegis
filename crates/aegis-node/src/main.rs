@@ -806,16 +806,28 @@ fn select_transactions(
     next.advance_for_block().map_err(show)?;
     let mut included = Vec::new();
     let mut kept = Vec::new();
+    let mut remaining = aegis_chain::block_transaction_budget();
     for tx in read_pool(home)? {
+        let bytes = tx.len().saturating_add(4);
+        if bytes > remaining {
+            kept.push(tx);
+            continue;
+        }
         match apply(&next, &tx) {
             Ok(outcome) => {
                 next = outcome.state;
                 included.push(tx);
+                remaining -= bytes;
             }
             Err(_) => kept.push(tx),
         }
     }
     if let Some(bytes) = extra {
+        if bytes.len().saturating_add(4) > remaining {
+            return Err(fail(
+                "transaction does not fit this block; mine the pending queue first",
+            ));
+        }
         apply(&next, bytes).map_err(reject)?;
         included.push(bytes.to_vec());
     }

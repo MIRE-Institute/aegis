@@ -16,6 +16,7 @@ struct FaultFs {
     events: Vec<String>,
     failure: Option<(usize, Mode)>,
 }
+impl ReadFileSystem for FaultFs {}
 
 fn injected() -> StoreError {
     std::io::Error::other("injected storage operation failure").into()

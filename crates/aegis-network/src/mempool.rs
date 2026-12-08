@@ -144,13 +144,49 @@ impl Mempool {
             subject: tx.intent.subject,
             nonce: tx.intent.nonce,
         };
+        self.insert_verified(identity, bytes.to_vec());
+        Ok(id)
+    }
+
+    fn insert_verified(&mut self, identity: aegis_chain::TransactionIdentity, bytes: Vec<u8>) {
+        let id = identity.transaction_id;
         self.bytes += bytes.len();
-        *self.by_account.entry(tx.intent.subject).or_insert(0) += 1;
-        self.items.insert(id, bytes.to_vec());
+        *self.by_account.entry(identity.subject).or_insert(0) += 1;
+        self.items.insert(id, bytes);
         self.identities.insert(id, identity);
         self.slots.insert((identity.subject, identity.nonce), id);
         self.dirty = true;
-        Ok(id)
+    }
+
+    // Input is sorted once. Every accepted prefix has already executed at this
+    // checkpoint, so rebuilding need only apply the next candidate once.
+    fn rebuild_sorted(state: &LedgerState, mut txs: Vec<Vec<u8>>) -> Self {
+        let mut pool = Self::default();
+        let Ok(mut cursor) = next_state(state) else {
+            return pool;
+        };
+        txs.sort_by_key(|tx| tx_order(tx));
+        for bytes in txs {
+            if pool.len() >= aegis_storage::MAX_PENDING_TRANSACTIONS {
+                break;
+            }
+            let Ok(identity) = aegis_chain::transaction_identity(&bytes) else {
+                continue;
+            };
+            if pool.contains(identity.transaction_id) {
+                continue;
+            }
+            let count = pool.by_account.get(&identity.subject).copied().unwrap_or(0);
+            if quota_allows(pool.bytes + 4 * pool.len(), count, bytes.len()).is_err() {
+                continue;
+            }
+            let Ok(outcome) = apply(&cursor, &bytes) else {
+                continue;
+            };
+            cursor = outcome.state;
+            pool.insert_verified(identity, bytes);
+        }
+        pool
     }
 
     pub fn admit_durable(
@@ -180,14 +216,23 @@ impl Mempool {
     }
 
     pub fn select(&self, state: &LedgerState) -> Vec<Vec<u8>> {
+        self.select_with_budget(state, aegis_chain::block_transaction_budget())
+    }
+
+    fn select_with_budget(&self, state: &LedgerState, mut remaining: usize) -> Vec<Vec<u8>> {
         let Ok(mut cursor) = next_state(state) else {
             return Vec::new();
         };
         let mut included = Vec::new();
         for tx in self.ordered() {
+            let bytes = tx.len().saturating_add(4);
+            if bytes > remaining {
+                continue;
+            }
             if let Ok(outcome) = apply(&cursor, tx) {
                 cursor = outcome.state;
                 included.push(tx.clone());
+                remaining -= bytes;
             }
         }
         included
@@ -203,17 +248,13 @@ impl Mempool {
     }
 
     pub fn revalidate(&mut self, state: &LedgerState) {
+        if !self.storage_ready() {
+            return;
+        }
         let before: Vec<_> = self.items.keys().copied().collect();
         let was_dirty = self.dirty;
-        let mut txs: Vec<Vec<u8>> = std::mem::take(&mut self.items).into_values().collect();
-        self.by_account.clear();
-        self.bytes = 0;
-        self.identities.clear();
-        self.slots.clear();
-        txs.sort_by_key(|tx| tx_order(tx));
-        for tx in txs {
-            let _ = self.admit(state, &tx);
-        }
+        let txs = std::mem::take(&mut self.items).into_values().collect();
+        *self = Self::rebuild_sorted(state, txs);
         self.dirty = was_dirty || !before.iter().eq(self.items.keys());
     }
 
@@ -223,20 +264,14 @@ impl Mempool {
                 "pending storage unavailable; restart required",
             ));
         }
-        let mut txs = match aegis_storage::load_pending(home) {
+        let txs = match aegis_storage::load_pending(home) {
             Ok(txs) => txs,
             Err(err) => {
                 self.storage_failed = true;
                 return Err(io::Error::other(err));
             }
         };
-        txs.sort_by_key(|tx| tx_order(tx));
-        let mut loaded = Self::default();
-        for tx in txs {
-            let _ = loaded.admit(state, &tx);
-        }
-        loaded.dirty = true;
-        *self = loaded;
+        *self = Self::rebuild_sorted(state, txs);
         Ok(())
     }
 
@@ -428,6 +463,84 @@ mod tests {
             assert_eq!(std::fs::read(home.join("pool.bin")).unwrap(), corrupt);
             std::fs::remove_dir_all(home).unwrap();
         }
+    }
+
+    #[test]
+    fn block_selection_keeps_overflowing_nonce_suffix_for_the_next_block() {
+        let f = signed::fixture();
+        let mut pool = Mempool::default();
+        for tx in &f.transactions {
+            pool.admit(&f.state, tx).unwrap();
+        }
+        let first_bytes = f.transactions[0].len() + 4;
+        assert!(pool
+            .select_with_budget(&f.state, first_bytes - 1)
+            .is_empty());
+        let first = pool.select_with_budget(&f.state, first_bytes);
+        assert_eq!(first, vec![f.transactions[0].clone()]);
+        assert_eq!(pool.len(), 2);
+        let mut chain = aegis_chain::Chain::in_memory(&f.genesis, f.state.clone()).unwrap();
+        let block = chain.mine(first.clone(), f.sender).unwrap();
+        assert_eq!(
+            chain.block_bytes(block.id).unwrap().len(),
+            aegis_primitives::MAX_BLOCK_BYTES - aegis_chain::block_transaction_budget()
+                + first_bytes
+        );
+        pool.remove(&first);
+        pool.revalidate(chain.state());
+        assert_eq!(pool.len(), 1);
+        let second = pool.select(chain.state());
+        assert_eq!(second, vec![f.transactions[1].clone()]);
+        chain.mine(second.clone(), f.sender).unwrap();
+        pool.remove(&second);
+        assert!(pool.is_empty());
+        assert_eq!(chain.state().account(f.sender).unwrap().nonce(), 2);
+    }
+
+    #[test]
+    fn sorted_batch_rebuild_matches_full_replay_with_bad_witnesses_and_conflicts() {
+        let f = signed::fixture_with_variants();
+        let mut bad = f.transactions[0].clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let mixed = vec![
+            bad,
+            f.transactions[1].clone(),
+            vec![1, 2, 3],
+            f.transactions[0].clone(),
+            f.transactions[0].clone(),
+            f.variants[0].clone(),
+            f.variants[1].clone(),
+        ];
+        let reference = |state: &LedgerState| {
+            let mut sorted = mixed.clone();
+            sorted.sort_by_key(|tx| tx_order(tx));
+            let mut pool = Mempool::default();
+            for tx in sorted {
+                let _ = pool.admit(state, &tx);
+            }
+            pool
+        };
+        let expected = reference(&f.state);
+        let mut batch = Mempool::rebuild_sorted(&f.state, mixed.clone());
+        assert_eq!(batch.items, expected.items);
+        assert_eq!(batch.by_account, expected.by_account);
+        assert_eq!(batch.identities, expected.identities);
+        assert_eq!(batch.slots, expected.slots);
+        assert_eq!(batch.byte_len(), expected.byte_len());
+        assert_eq!(batch.len(), 2);
+        let mut chain = aegis_chain::Chain::in_memory(&f.genesis, f.state.clone()).unwrap();
+        chain
+            .mine(vec![f.transactions[0].clone()], f.sender)
+            .unwrap();
+        batch.revalidate(chain.state());
+        let expected = reference(chain.state());
+        assert_eq!(batch.items, expected.items);
+        assert_eq!(batch.len(), 1);
+        assert!(batch.contains(
+            aegis_chain::transaction_identity(&f.transactions[1])
+                .unwrap()
+                .transaction_id
+        ));
     }
 
     #[test]
