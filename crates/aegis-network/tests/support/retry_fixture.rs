@@ -13,9 +13,18 @@ pub struct Fixture {
     pub sender: HashPair,
     pub recipient: HashPair,
     pub transactions: Vec<Vec<u8>>,
+    pub variants: Vec<Vec<u8>>,
 }
 
 pub fn fixture() -> Fixture {
+    make_fixture(false)
+}
+
+pub fn fixture_with_variants() -> Fixture {
+    make_fixture(true)
+}
+
+fn make_fixture(variants: bool) -> Fixture {
     let ml = MlDsaKey::generate().unwrap();
     let slh = SlhKey::generate().unwrap();
     let recovery_ml = MlDsaKey::generate().unwrap();
@@ -67,6 +76,39 @@ pub fn fixture() -> Fixture {
         ],
     )
     .unwrap();
+    let mut alternatives = Vec::new();
+    if variants {
+        for amount in [1, 2] {
+            let prepared = prepare(
+                &state,
+                Draft::Transfer {
+                    from: sender,
+                    to: recipient,
+                    amount: Amount::new(amount),
+                    expiry_height: 400,
+                },
+            )
+            .unwrap();
+            let witnesses = prepared
+                .required
+                .iter()
+                .map(|r| {
+                    let message = signing_message(r.role, &prepared.intent_bytes);
+                    Witness {
+                        role: r.role,
+                        key_id: r.key_id,
+                        algorithm: r.algorithm,
+                        signature: if r.algorithm == AlgorithmId::ML_DSA_65 {
+                            ml.sign(&message).unwrap()
+                        } else {
+                            slh.sign(&message).unwrap()
+                        },
+                    }
+                })
+                .collect();
+            alternatives.push(seal(&prepared.intent, witnesses).unwrap());
+        }
+    }
     let mut planning = state.clone();
     let mut transactions = Vec::new();
     for _ in 0..2 {
@@ -107,5 +149,6 @@ pub fn fixture() -> Fixture {
         sender,
         recipient,
         transactions,
+        variants: alternatives,
     }
 }

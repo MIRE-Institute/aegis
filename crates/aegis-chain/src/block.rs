@@ -102,6 +102,11 @@ pub fn decode_body(bytes: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), aegis_codec:
     let mut dec = aegis_codec::Decoder::new(bytes);
     let coinbase = dec.bytes(1024)?.to_vec();
     let count = dec.u32()? as usize;
+    // Every entry needs at least a four-byte length prefix. Reject impossible
+    // counts before reserving memory, including when reopening stored bodies.
+    if count > dec.remaining() / 4 {
+        return Err(aegis_codec::CodecError::Limit);
+    }
     let mut transactions = Vec::with_capacity(count);
     for _ in 0..count {
         transactions.push(dec.bytes(aegis_primitives::MAX_TX_BYTES)?.to_vec());
@@ -116,4 +121,18 @@ pub fn witness_root(ids: &[HashPair]) -> Result<HashPair, aegis_crypto::CryptoEr
         .map(|id| id.as_bytes().to_vec())
         .collect::<Vec<_>>();
     aegis_tree::root(&payloads)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn impossible_transaction_count_is_rejected_before_allocation() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            super::decode_body(&body),
+            Err(aegis_codec::CodecError::Limit)
+        );
+    }
 }

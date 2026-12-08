@@ -34,6 +34,8 @@ pub struct Mempool {
     items: BTreeMap<HashPair, Vec<u8>>,
     by_account: BTreeMap<HashPair, usize>,
     bytes: usize,
+    identities: BTreeMap<HashPair, aegis_chain::TransactionIdentity>,
+    slots: BTreeMap<(HashPair, u64), HashPair>,
 }
 
 impl Mempool {
@@ -51,6 +53,19 @@ impl Mempool {
 
     pub fn get(&self, id: HashPair) -> Option<&[u8]> {
         self.items.get(&id).map(Vec::as_slice)
+    }
+
+    pub fn identity(&self, id: HashPair) -> Option<aegis_chain::TransactionIdentity> {
+        self.identities.get(&id).copied()
+    }
+    pub fn pending_nonce(
+        &self,
+        subject: HashPair,
+        nonce: u64,
+    ) -> Option<aegis_chain::TransactionIdentity> {
+        self.slots
+            .get(&(subject, nonce))
+            .and_then(|id| self.identity(*id))
     }
 
     /// Bounded rotating inventory, including entries missed on an earlier
@@ -99,9 +114,17 @@ impl Mempool {
             return Err(Reject::Conflict);
         }
         apply(&staged, bytes).map_err(|_| Reject::Invalid)?;
+        let identity = aegis_chain::TransactionIdentity {
+            transaction_id: id,
+            intent_id: commit(domain::INTENT, &tx.intent_bytes).map_err(|_| Reject::Invalid)?,
+            subject: tx.intent.subject,
+            nonce: tx.intent.nonce,
+        };
         self.bytes += bytes.len();
         *self.by_account.entry(tx.intent.subject).or_insert(0) += 1;
         self.items.insert(id, bytes.to_vec());
+        self.identities.insert(id, identity);
+        self.slots.insert((identity.subject, identity.nonce), id);
         Ok(id)
     }
 
@@ -132,6 +155,8 @@ impl Mempool {
         let mut txs: Vec<Vec<u8>> = std::mem::take(&mut self.items).into_values().collect();
         self.by_account.clear();
         self.bytes = 0;
+        self.identities.clear();
+        self.slots.clear();
         txs.sort_by_key(|tx| tx_order(tx));
         for tx in txs {
             let _ = self.admit(state, &tx);
@@ -179,6 +204,9 @@ impl Mempool {
             return;
         };
         self.bytes = self.bytes.saturating_sub(tx.len());
+        if let Some(identity) = self.identities.remove(&id) {
+            self.slots.remove(&(identity.subject, identity.nonce));
+        }
         if let Ok(decoded) = decode_transaction(&tx) {
             if let Some(count) = self.by_account.get_mut(&decoded.intent.subject) {
                 *count = count.saturating_sub(1);

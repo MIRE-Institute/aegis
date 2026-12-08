@@ -144,6 +144,21 @@ fn uncertain_commit_restart_and_identical_signed_retry_apply_at_most_once() {
         assert_eq!(chain.cumulative_work(), Work::ZERO);
         assert!(chain.state().encode().unwrap() == state.encode().unwrap());
         assert!(chain.block_bytes(id).is_none());
+        let txid = transaction_identity(&tx).unwrap().transaction_id;
+        assert_eq!(chain.state_root(), state.commitment().unwrap());
+        assert!(chain
+            .receipts
+            .receipt(txid, &chain.records)
+            .canonical
+            .is_none());
+        assert!(matches!(
+            chain.transaction_receipt(txid),
+            Err(ChainError::StorageUnavailable)
+        ));
+        assert!(matches!(
+            chain.canonical_nonce(sender, 0),
+            Err(ChainError::StorageUnavailable)
+        ));
         assert!(matches!(
             chain.mine(vec![tx.clone()], sender),
             Err(ChainError::StorageUnavailable)
@@ -155,12 +170,31 @@ fn uncertain_commit_restart_and_identical_signed_retry_apply_at_most_once() {
         let mut reopened = Chain::open(&home).unwrap();
         assert!(reopened.storage_ready());
         assert_eq!(reopened.height(), u64::from(stage == 3));
+        assert_eq!(
+            reopened
+                .transaction_receipt(txid)
+                .unwrap()
+                .canonical
+                .is_some(),
+            stage == 3
+        );
         if stage < 3 {
             // A complete uncommitted record must not be adopted on open, but an
             // explicit retry must revalidate it rather than fail as a duplicate.
             reopened.ingest(bytes.clone(), None).unwrap();
         }
         assert_eq!(reopened.height(), 1);
+        let placement = reopened
+            .transaction_receipt(txid)
+            .unwrap()
+            .canonical
+            .unwrap();
+        assert_eq!(placement.block_id, id);
+        assert_eq!(placement.transaction_index, 0);
+        assert_eq!(
+            reopened.canonical_nonce(sender, 0).unwrap(),
+            Some(placement)
+        );
         assert_eq!(reopened.state().account(sender).unwrap().nonce(), 1);
         assert_eq!(
             reopened.state().account(sender).unwrap().balance(),
@@ -232,6 +266,115 @@ fn uncertain_reorganization_keeps_cached_tip_work_and_state_together() {
     assert_eq!(
         reopened.state().encode().unwrap(),
         fork.state().encode().unwrap()
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn receipt_rebuild_rejects_tampered_canonical_body_and_skips_tampered_side_body() {
+    let (genesis, state, sender, _, tx) = signed_fixture();
+    let home = scratch("receipt-body");
+    let mut chain = Chain::initialize(&home, &genesis, &state).unwrap();
+    let included = chain.mine(vec![tx.clone()], sender).unwrap();
+    chain.mine(Vec::new(), sender).unwrap();
+    let side = chain
+        .mine_on(
+            chain.genesis_id(),
+            chain.view().consensus.genesis_time + 60,
+            sender,
+            vec![tx.clone()],
+            100_000,
+        )
+        .unwrap();
+    let txid = transaction_identity(&tx).unwrap().transaction_id;
+    assert_eq!(chain.transaction_receipt(txid).unwrap().observed_total, 2);
+    drop(chain);
+    let corrupt = |id: HashPair| {
+        let path = home.join("blocks").join(hex_encode(id.as_bytes()));
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes).unwrap();
+    };
+    corrupt(side.id);
+    let chain = Chain::open(&home).unwrap();
+    assert_eq!(chain.transaction_receipt(txid).unwrap().observed_total, 1);
+    assert_eq!(
+        chain
+            .transaction_receipt(txid)
+            .unwrap()
+            .canonical
+            .unwrap()
+            .block_id,
+        included.id
+    );
+    drop(chain);
+    corrupt(included.id);
+    assert!(Chain::open(&home).is_err());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn uncertain_reorg_does_not_publish_speculative_receipt_changes() {
+    let (genesis, state, sender, _, tx) = signed_fixture();
+    let home = scratch("receipt-reorg");
+    let mut chain = Chain::initialize(&home, &genesis, &state).unwrap();
+    chain.mine(vec![tx.clone()], sender).unwrap();
+    chain.mine(Vec::new(), sender).unwrap();
+    let old_tip = chain.tip_id();
+    let txid = transaction_identity(&tx).unwrap().transaction_id;
+    let original = chain.transaction_receipt(txid).unwrap().canonical.unwrap();
+    let mut fork = Chain::in_memory(&genesis, state).unwrap();
+    let first = fork.mine(Vec::new(), sender).unwrap();
+    chain
+        .ingest(fork.block_bytes(first.id).unwrap(), None)
+        .unwrap();
+    // Choose a losing equal-work second block so the tested failure must remove
+    // the old canonical receipt, rather than failing after an earlier tie reorg.
+    let second = (1..=1024)
+        .find_map(|seed| {
+            let bytes = fork
+                .assemble(
+                    first.id,
+                    fork.scheduled_time(first.id).unwrap(),
+                    sender,
+                    &[],
+                    seed * 100_000,
+                )
+                .unwrap();
+            (Header::parse(&bytes).unwrap().id() > old_tip).then_some(bytes)
+        })
+        .expect("find a losing equal-work fork");
+    let second_id = Header::parse(&second).unwrap().id();
+    fork.ingest(second.clone(), None).unwrap();
+    chain.ingest(second, None).unwrap();
+    assert_eq!(fork.tip_id(), second_id);
+    assert_eq!(chain.tip_id(), old_tip);
+    let next = fork.mine(Vec::new(), sender).unwrap();
+    let err = chain
+        .ingest_with(fork.block_bytes(next.id).unwrap(), None, |chain| {
+            chain.save()?;
+            Err(StoreError::Io(std::io::Error::other("lost reorg acknowledgement")).into())
+        })
+        .unwrap_err();
+    assert!(err.is_storage_failure());
+    assert_eq!(
+        chain.receipts.receipt(txid, &chain.records).canonical,
+        Some(original)
+    );
+    assert_eq!(chain.receipts.slot(sender, 0), Some(original));
+    assert!(chain.transaction_receipt(txid).is_err());
+    drop(chain);
+    let reopened = Chain::open(&home).unwrap();
+    assert_eq!(reopened.tip_id(), next.id);
+    assert!(reopened
+        .transaction_receipt(txid)
+        .unwrap()
+        .canonical
+        .is_none());
+    assert!(reopened.canonical_nonce(sender, 0).unwrap().is_none());
+    assert_eq!(
+        reopened.state_root(),
+        reopened.state().commitment().unwrap()
     );
     std::fs::remove_dir_all(home).unwrap();
 }

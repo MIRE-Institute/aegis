@@ -70,8 +70,10 @@ fn base_routes() -> Router<Arc<Hub>> {
         .route("/health", get(health))
         .route("/status", get(status))
         .route("/account/{id}", get(account))
+        .route("/account/{id}/nonce/{nonce}", get(nonce_receipt))
         .route("/block/{id}", get(block))
         .route("/tx", post(submit_tx))
+        .route("/tx/{id}", get(transaction_receipt))
 }
 
 pub fn public_router(hub: Arc<Hub>) -> Router {
@@ -315,6 +317,41 @@ async fn submit_tx(
         Err(crate::mempool::Reject::StorageUnavailable) => Err(StatusCode::SERVICE_UNAVAILABLE),
         Err(_) => Ok((StatusCode::UNPROCESSABLE_ENTITY, "rejected\n".to_string())),
     }
+}
+
+async fn transaction_receipt(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::receipts::Receipt>, StatusCode> {
+    if !hub.allow_public() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let id = parse_peer_id(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    hub.transaction_receipt(id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn nonce_receipt(
+    State(hub): State<Arc<Hub>>,
+    Path((id, nonce)): Path<(String, String)>,
+) -> Result<Json<crate::receipts::NonceReceipt>, StatusCode> {
+    if !hub.allow_public() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let id = parse_peer_id(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if nonce.is_empty()
+        || !nonce.bytes().all(|b| b.is_ascii_digit())
+        || (nonce.len() > 1 && nonce.starts_with('0'))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let nonce = nonce.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    hub.nonce_receipt(id, nonce)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn mine(

@@ -572,6 +572,27 @@ impl Hub {
         Ok(id)
     }
 
+    pub async fn transaction_receipt(
+        &self,
+        id: HashPair,
+    ) -> Result<crate::receipts::Receipt, NetError> {
+        let chain = self.chain.lock().await;
+        let pool = self.pool.lock().await;
+        Ok(crate::receipts::Receipt::new(&chain, &pool, id)?)
+    }
+
+    pub async fn nonce_receipt(
+        &self,
+        subject: HashPair,
+        nonce: u64,
+    ) -> Result<crate::receipts::NonceReceipt, NetError> {
+        let chain = self.chain.lock().await;
+        let pool = self.pool.lock().await;
+        Ok(crate::receipts::NonceReceipt::new(
+            &chain, &pool, subject, nonce,
+        )?)
+    }
+
     pub async fn mine_once(&self) -> Result<String, NetError> {
         self.mine_with(MineRequest::default()).await
     }

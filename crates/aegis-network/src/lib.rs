@@ -13,6 +13,7 @@ mod identity;
 mod mempool;
 mod message;
 mod node;
+mod receipts;
 mod rpc;
 mod tls;
 

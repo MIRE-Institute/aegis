@@ -90,6 +90,192 @@ async fn stop(node: Running) {
         .unwrap();
 }
 
+async fn receipt_json(node: &Running, path: &str) -> serde_json::Value {
+    let (code, body) = raw_rpc(node, "GET", path, b"", false).await;
+    assert_eq!(code, 200, "{path}: {body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["finality"], "not_established");
+    let status = status_of(node).await;
+    assert_eq!(value["checkpoint"]["tip"], status.tip);
+    assert_eq!(value["checkpoint"]["height"], status.height);
+    assert_eq!(value["checkpoint"]["state_root"], status.state);
+    value
+}
+
+fn receipt_branch(
+    f: &retry_fixture::Fixture,
+    tx: Option<&Vec<u8>>,
+    length: usize,
+    seed: u64,
+) -> aegis_chain::Chain {
+    let mut branch = aegis_chain::Chain::in_memory(&f.genesis, f.state.clone()).unwrap();
+    for height in 0..length {
+        let tip = branch.tip_id();
+        branch
+            .mine_on(
+                tip,
+                branch.scheduled_time(tip).unwrap(),
+                f.sender,
+                if height == 0 {
+                    tx.cloned().into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+                seed,
+            )
+            .unwrap();
+    }
+    branch
+}
+
+#[tokio::test]
+async fn canonical_receipts_follow_reorgs_conflicts_and_restart() {
+    use aegis_chain::{transaction_identity, Chain};
+    let root = std::env::temp_dir().join(format!("aegis-receipts-{}", std::process::id()));
+    let home = root.join("node");
+    let f = retry_fixture::fixture_with_variants();
+    let original = transaction_identity(&f.transactions[0]).unwrap();
+    let alternate = transaction_identity(&f.variants[0]).unwrap();
+    let different = transaction_identity(&f.variants[1]).unwrap();
+    assert_ne!(original.transaction_id, alternate.transaction_id);
+    assert_eq!(original.intent_id, alternate.intent_id);
+    assert_ne!(original.intent_id, different.intent_id);
+    Chain::initialize(&home, &f.genesis, &f.state).unwrap();
+    let path = format!("/tx/{}", original.transaction_id);
+    let slot = format!("/account/{}/nonce/0", f.sender);
+    let node = start(&home).await;
+    assert_eq!(receipt_json(&node, &path).await["status"], "unknown");
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(receipt_json(&node, &path).await["status"], "pending");
+    assert_eq!(
+        receipt_json(&node, &slot).await["pending"]["transaction_id"],
+        original.transaction_id.to_string()
+    );
+    stop(node).await;
+    let node = start(&home).await;
+    assert_eq!(receipt_json(&node, &path).await["status"], "pending");
+    assert!(raw_rpc(&node, "POST", "/admin/mine", b"", true)
+        .await
+        .1
+        .starts_with("mined "));
+    let included = receipt_json(&node, &path).await;
+    assert_eq!(included["status"], "canonical");
+    assert_eq!(included["canonical"]["transaction_index"], 0);
+    assert_eq!(included["canonical"]["confirmations"], 1);
+    assert_eq!(included["pending"], false);
+    assert!(receipt_json(&node, &slot).await["pending"].is_null());
+    for invalid in [
+        "/tx/bad".to_string(),
+        format!("/account/{}/nonce/-1", f.sender),
+        format!("/account/{}/nonce/01", f.sender),
+        format!("/account/{}/nonce/18446744073709551616", f.sender),
+    ] {
+        assert_eq!(raw_rpc(&node, "GET", &invalid, b"", false).await.0, 400);
+    }
+    let absent = format!(
+        "/account/{}/nonce/{}",
+        aegis_primitives::HashPair::from_bytes([0; 96]),
+        u64::MAX
+    );
+    let missing = receipt_json(&node, &absent).await;
+    assert_eq!(missing["account_exists"], false);
+    assert!(missing["canonical"].is_null() && missing["pending"].is_null());
+    stop(node).await;
+
+    let mut chain = Chain::open(&home).unwrap();
+    // More than the response cap: one exact signed transaction in many competing blocks.
+    for seed in 1..=9 {
+        let branch = receipt_branch(&f, Some(&f.transactions[0]), 1, seed * 100_000);
+        chain
+            .ingest(branch.block_bytes(branch.tip_id()).unwrap(), None)
+            .unwrap();
+    }
+    assert_eq!(
+        chain
+            .transaction_receipt(original.transaction_id)
+            .unwrap()
+            .observed
+            .len(),
+        8
+    );
+    let empty = receipt_branch(&f, None, 2, 2_000_000);
+    for id in empty.canonical_ids() {
+        chain.ingest(empty.block_bytes(*id).unwrap(), None).unwrap();
+    }
+    assert!(chain
+        .transaction_receipt(original.transaction_id)
+        .unwrap()
+        .canonical
+        .is_none());
+    assert!(chain.canonical_nonce(f.sender, 0).unwrap().is_none());
+    drop(chain);
+    let node = start(&home).await;
+    let orphan = receipt_json(&node, &path).await;
+    assert_eq!(orphan["status"], "not_canonical");
+    assert_eq!(orphan["observed_truncated"], true);
+    assert!(orphan["observed_total"].as_u64().unwrap() >= 9);
+    assert_eq!(orphan["observed"].as_array().unwrap().len(), 8);
+    for p in orphan["observed"].as_array().unwrap() {
+        assert_eq!(p["canonical"], false);
+        assert_eq!(p["confirmations"], 0);
+    }
+    stop(node).await;
+
+    // Switch the slot to another witness, another intent, then back to the original.
+    for (tx, length, kind) in [
+        (&f.variants[0], 3, Some("same_intent_different_witness")),
+        (&f.variants[1], 4, Some("different_intent")),
+        (&f.transactions[0], 5, None),
+    ] {
+        let mut chain = Chain::open(&home).unwrap();
+        let branch = receipt_branch(&f, Some(tx), length, 3_000_000 + length as u64 * 100_000);
+        for id in branch.canonical_ids() {
+            chain
+                .ingest(branch.block_bytes(*id).unwrap(), None)
+                .unwrap();
+        }
+        let canonical = chain.canonical_nonce(f.sender, 0).unwrap().unwrap();
+        assert_eq!(
+            canonical.transaction.transaction_id,
+            transaction_identity(tx).unwrap().transaction_id
+        );
+        assert_eq!(chain.state_root(), chain.state().commitment().unwrap());
+        let before = chain.transaction_receipt(original.transaction_id).unwrap();
+        assert_eq!(before.canonical.is_some(), kind.is_none());
+        assert_eq!(before.conflict.is_some(), kind.is_some());
+        drop(chain);
+        let node = start(&home).await;
+        let result = receipt_json(&node, &path).await;
+        assert_eq!(
+            result["status"],
+            if kind.is_some() {
+                "conflicted"
+            } else {
+                "canonical"
+            }
+        );
+        if let Some(kind) = kind {
+            assert_eq!(result["conflict"]["kind"], kind);
+            assert_eq!(result["conflict"]["inclusion"]["confirmations"], length);
+        } else {
+            assert_eq!(result["canonical"]["confirmations"], length);
+        }
+        let nonce = receipt_json(&node, &slot).await;
+        assert_eq!(
+            nonce["canonical"]["transaction"]["transaction_id"],
+            canonical.transaction.transaction_id.to_string()
+        );
+        assert_eq!(nonce["checkpoint"], result["checkpoint"]);
+        stop(node).await;
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn uncertain_mining_quarantines_rpc_and_original_bytes_retry_once_after_restart() {
     let root = std::env::temp_dir().join(format!("aegis-retry-rpc-{}", std::process::id()));
@@ -117,6 +303,15 @@ async fn uncertain_mining_quarantines_rpc_and_original_bytes_retry_once_after_re
     assert_eq!(failed.tip, initial.tip);
     assert_eq!(failed.mempool_txs, 1);
     assert_eq!(raw_rpc(&node, "GET", "/health", b"", false).await.0, 503);
+    let txid = aegis_chain::transaction_identity(&f.transactions[0])
+        .unwrap()
+        .transaction_id;
+    for path in [
+        format!("/tx/{txid}"),
+        format!("/account/{}/nonce/0", f.sender),
+    ] {
+        assert_eq!(raw_rpc(&node, "GET", &path, b"", false).await.0, 503);
+    }
     assert_eq!(
         raw_rpc(&node, "GET", &format!("/account/{}", f.sender), b"", false)
             .await

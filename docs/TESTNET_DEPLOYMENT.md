@@ -220,6 +220,16 @@ aegis --home /var/lib/aegis net run --rpc-public --config /etc/aegis/node.conf
 
 Public routes, rate-limited, are `GET /health`, `GET /status`, `GET /account/<id>`, `GET /block/<id>`, and `POST /tx`. Admin routes and `GET /metrics` are on the loopback admin port. A public bind refuses to serve them. Metrics are Prometheus text. Health is a small JSON document with `ok`, `height`, and `synced`.
 
+`GET /tx/<id>` reports exact signed-transaction inclusion, pending membership and
+canonical nonce conflicts. `GET /account/<id>/nonce/<nonce>` identifies the
+canonical spender and local pending candidate for that slot. Both return a
+checkpoint and explicitly leave finality unestablished. Preserve original signed
+bytes after uncertain results; compare both exact and intent IDs. Unknown is not
+proof of rejection, and an accepted submission does not promise durable pool
+storage. See [the receipt contract](adr/0019-canonical-transaction-receipts.md).
+Valid receipt requests return 503 while storage is unavailable after a failed
+save; restart and verify storage before retrying.
+
 Logs go to stderr. `log_json=true` or `AEGIS_LOG=json` selects JSON lines. `RUST_LOG` selects the tracing filter. The default filter is `info`.
 
 SIGTERM and SIGINT stop the accept, dial, mine, and RPC tasks. A torn tip file is recovered from the backup on the next open. Open checks header linkage, proof of work, and the stored state root. It does not re-execute SLH-DSA transactions.

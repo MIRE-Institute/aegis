@@ -10,6 +10,12 @@
 
 mod block;
 mod pow;
+mod receipts;
+use receipts::ReceiptIndex;
+pub use receipts::{
+    transaction_identity, TransactionIdentity, TransactionInclusion, TransactionReceipt,
+    MAX_RECEIPT_OBSERVATIONS,
+};
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -79,6 +85,8 @@ pub struct Chain {
     ids: Vec<HashPair>,
     records: BTreeMap<HashPair, Record>,
     storage_ready: bool,
+    state_root: HashPair,
+    receipts: ReceiptIndex,
 }
 
 struct Record {
@@ -87,6 +95,7 @@ struct Record {
     post_state: LedgerState,
     cumulative: Work,
     dirty: bool,
+    transactions: Vec<TransactionIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +133,7 @@ impl Chain {
         let mut chain = Self::from_loaded(Some(store), &genesis, state, tip)?;
         chain.load_blocks()?;
         chain.check_tip()?;
+        chain.rebuild_receipts()?;
         Ok(chain)
     }
 
@@ -142,6 +152,7 @@ impl Chain {
         if tip.ids.len() as u64 != state.height() {
             return Err(ChainError::Consensus("tip height does not match state"));
         }
+        let state_root = state.commitment()?;
         Ok(Self {
             store,
             genesis_id: view.commitment,
@@ -152,6 +163,8 @@ impl Chain {
             ids: tip.ids,
             records: BTreeMap::new(),
             storage_ready: true,
+            state_root,
+            receipts: ReceiptIndex::default(),
         })
     }
 
@@ -164,6 +177,35 @@ impl Chain {
     /// Construct a new chain with `open` to validate the selected disk checkpoint.
     pub fn storage_ready(&self) -> bool {
         self.storage_ready
+    }
+
+    pub fn state_root(&self) -> HashPair {
+        self.state_root
+    }
+
+    pub fn transaction_receipt(&self, id: HashPair) -> Result<TransactionReceipt, ChainError> {
+        self.require_storage()?;
+        Ok(self.receipts.receipt(id, &self.records))
+    }
+
+    pub fn canonical_nonce(
+        &self,
+        subject: HashPair,
+        nonce: u64,
+    ) -> Result<Option<TransactionInclusion>, ChainError> {
+        self.require_storage()?;
+        Ok(self.receipts.slot(subject, nonce))
+    }
+
+    fn rebuild_receipts(&mut self) -> Result<(), ChainError> {
+        let mut index = ReceiptIndex::default();
+        for (id, record) in &self.records {
+            index.record(*id, record);
+        }
+        let selection = index.plan(&self.records, &[], &self.ids, 0)?;
+        index.select(selection);
+        self.receipts = index;
+        Ok(())
     }
 
     fn require_storage(&self) -> Result<(), ChainError> {
@@ -378,6 +420,7 @@ impl Chain {
         if tx_root != header.tx_root || state_root != header.state_root {
             return Err(ChainError::Consensus("commitment mismatch"));
         }
+        let transactions = receipts::block_transactions(&bytes[HEADER_LEN..], header.tx_root)?;
         let block_work =
             block_work(&header.target).ok_or(ChainError::Consensus("invalid target"))?;
         let cumulative = self
@@ -387,6 +430,7 @@ impl Chain {
         let old_ids = self.ids.clone();
         let old_state = self.state.clone();
         let old_work = self.work;
+        let old_root = self.state_root;
         let displaced = self.records.insert(
             id,
             Record {
@@ -395,10 +439,12 @@ impl Chain {
                 post_state: post_state.clone(),
                 cumulative,
                 dirty: true,
+                transactions,
             },
         );
         let better = cumulative > self.work || (cumulative == self.work && id < self.tip_id());
         let mut depth = 0;
+        let mut selection = None;
         if better {
             let new_ids = match self.walk(id) {
                 Ok(ids) => ids,
@@ -412,14 +458,32 @@ impl Chain {
                 }
             };
             depth = orphan_depth(&old_ids, &new_ids);
+            selection = match self.receipts.plan(
+                &self.records,
+                &old_ids,
+                &new_ids,
+                old_ids.len() - depth as usize,
+            ) {
+                Ok(plan) => Some(plan),
+                Err(err) => {
+                    if let Some(record) = displaced {
+                        self.records.insert(id, record);
+                    } else {
+                        self.records.remove(&id);
+                    }
+                    return Err(err);
+                }
+            };
             self.ids = new_ids;
             self.work = cumulative;
             self.state = post_state;
+            self.state_root = state_root;
         }
         if let Err(cause) = save(self) {
             self.ids = old_ids;
             self.state = old_state;
             self.work = old_work;
+            self.state_root = old_root;
             if let Some(record) = displaced {
                 self.records.insert(id, record);
             } else {
@@ -430,6 +494,10 @@ impl Chain {
                 id,
                 cause: Box::new(cause),
             });
+        }
+        self.receipts.record(id, &self.records[&id]);
+        if let Some(plan) = selection {
+            self.receipts.select(plan);
         }
         Ok(Outcome {
             id,
@@ -659,6 +727,9 @@ impl Chain {
             ));
         }
         for (name, bytes, snapshot) in blocks {
+            if bytes.len() > MAX_BLOCK_BYTES {
+                continue;
+            }
             let Some(header) = Header::parse(&bytes) else {
                 continue;
             };
@@ -679,6 +750,11 @@ impl Chain {
             let Some(added) = block_work(&header.target) else {
                 continue;
             };
+            let transactions =
+                match receipts::block_transactions(&bytes[HEADER_LEN..], header.tx_root) {
+                    Ok(txs) => txs,
+                    Err(_) => continue,
+                };
             self.records.insert(
                 id,
                 Record {
@@ -687,6 +763,7 @@ impl Chain {
                     post_state,
                     cumulative: added,
                     dirty: false,
+                    transactions,
                 },
             );
         }
