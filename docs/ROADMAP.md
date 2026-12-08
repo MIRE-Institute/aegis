@@ -10,8 +10,8 @@ Automatic administrative-partition reconnection, explicit isolated sync status,
 structured violation reasons, a 2,000-block synchronization regression and
 header-request deadlines are implemented. Per-session request and outbound-byte
 pacing is specified in [ADR 0014](adr/0014-peer-serving-budgets.md).
-The complete 90-test release suite passes on Windows x86-64 and Linux ARM64 at
-`52a3a2d`; the latter was run on a laboratory Pi. Physical network tests must
+The complete 94-test release suite passes on Windows x86-64 and Linux ARM64 at
+`f5f8018`; the latter was run on a laboratory Pi. Physical network tests must
 verify the resulting build without requiring a manual recovery restart.
 
 ## Handshake admission (AEG-NET-001)
@@ -60,11 +60,19 @@ reproduced and repaired a retry rollback: recovered temporary state is now
 protected before reuse. Read-only reopen and the storage format are unchanged.
 See [ADR 0017](adr/0017-persistence-fault-boundary.md) and the
 [validation report](research/PERSISTENCE_IO_FAULT_VALIDATION.md). Complete suites
-now pass 90 tests on each platform.
+passed 90 tests on each platform at that milestone.
 
-Next, validate chain/node handling of uncertain commit results and transaction
-retry semantics. Expand read/metadata fault coverage and keep platform guarantees
-explicit before authorized disposable device-level power-loss experiments.
+Chain save errors now quarantine further work, restore cached checkpoint fields
+together and report unavailable storage through status, health and metrics.
+Original signed-byte retries are checked across restart; complete uncommitted
+blocks are explicitly refetched and re-executed rather than skipped as known.
+See [ADR 0018](adr/0018-uncertain-chain-commits.md) and the
+[retry validation report](research/UNCERTAIN_COMMIT_RETRY_VALIDATION.md).
+Complete suites now pass 94 tests on each platform.
+
+Next, add canonical transaction receipt/conflict lookup across reorgs, then review
+durable pool admission. Expand read/metadata fault coverage and keep platform
+guarantees explicit before authorized disposable device-level power-loss experiments.
 Process termination tests do not prove power-loss durability. Multi-hour and
 near-capacity loads, WAN behavior, fairness under churn and maximum sustainable
 signing remain open.

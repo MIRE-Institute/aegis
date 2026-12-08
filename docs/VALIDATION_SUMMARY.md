@@ -188,6 +188,36 @@ status matched, identity/configuration hashes were unchanged, and the restarted
 node reconnected and advanced beyond the stopped checkpoint with zero observed
 invalid blocks or peer violations. No faults were injected into its live home.
 
+## Uncertain chain commits and original-byte retries: 2026-12-08
+
+Implementation `f5f8018ab79827a3dc5f329b9cef47fbcf903012` passed the complete
+locked release suite on Windows x86-64 and Linux ARM64: **94 Rust tests each,
+zero failed, ignored or filtered**. Both platforms passed four Python checks;
+Windows formatting, shared-fixture formatting and strict all-target Clippy passed.
+
+Failed saves now restore cached tip/work/state together and quarantine further
+chain mutation. The node stops mining/peer activity and returns HTTP 503 for
+valid health, ledger-read, transaction, mining and resume requests while faulted.
+Status/metrics expose storage readiness and identify cached checkpoint data.
+Restart validates the selected disk checkpoint and revalidates the pending pool.
+Explicit refetch/re-ingestion handles complete uncommitted records without
+automatically adopting them on open. A focused restart stall was reproduced and
+fixed without extending its deadline; local storage failure does not count as an
+invalid block or peer violation.
+
+Genuine signed original-byte retries are checked before/after tip publication,
+with balances/nonces and canonical contents unchanged by repeated spent retries.
+HTTP admission remains pending admission; nonce advancement or 422 alone is not
+a confirmation receipt. See [ADR 0018](adr/0018-uncertain-chain-commits.md) and the
+[public report](research/UNCERTAIN_COMMIT_RETRY_VALIDATION.md) for exact cases,
+the composition boundary and remaining receipt/durable-queue work.
+
+The Pi was updated to the verified artifact with a consistent private backup and
+rollback image retained. Old/new read-only checkpoint output matched; identity
+and configuration hashes remained unchanged. The new node reported storage ready,
+reconnected and advanced beyond the stopped checkpoint with zero observed invalid
+blocks or peer violations. No faults were injected into its live home.
+
 ## Remaining work
 
 Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource

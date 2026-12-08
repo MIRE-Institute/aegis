@@ -146,6 +146,32 @@ See [ADR 0017](adr/0017-persistence-fault-boundary.md) and the
 [fault-validation report](research/PERSISTENCE_IO_FAULT_VALIDATION.md) for scope
 and platform-specific counts.
 
+## Uncertain commit results and retries
+
+A failed chain save latches storage unavailable. The node stops mining and peer
+activity; it does not keep retrying writes against a speculative in-memory tip.
+Valid health, account/block, transaction, mining and resume requests return 503.
+`/status` and loopback `/metrics` remain available: `storage_ready=false`,
+`synced=false`, `sync_state=storage_fault`, and `aegis_storage_ready 0` identify
+the fault. Checkpoint and pending-count fields are then cached diagnostics,
+not an authoritative statement of the possibly newer on-disk outcome.
+
+Inspect and fix the storage cause, preserve the home/recovery files and restart
+the node. Administrative resume cannot clear this latch. Restart reopens and
+checks the selected checkpoint and revalidates the pending pool. A complete
+uncommitted block left on disk can be fetched and executed again; its presence
+alone never makes it canonical.
+
+Retain the original signed transaction after an uncertain result. Pending
+duplicates and spent nonces still return 422; admission is not confirmation.
+Neither 422, a changed nonce, nor header availability alone proves that the
+particular transaction confirmed. Do not create a replacement with a higher
+nonce merely to force acceptance after an uncertain response. Canonical receipt
+lookup and competing-transaction reporting remain separate work.
+
+See [ADR 0018](adr/0018-uncertain-chain-commits.md) and the
+[retry validation report](research/UNCERTAIN_COMMIT_RETRY_VALIDATION.md).
+
 ## Genesis
 
 Genesis is created once, on one machine, from four vaults. That step signs SLH-DSA-SHAKE-192s proofs of possession. It is slow. The allocation is an integer count of valueless units.

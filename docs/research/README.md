@@ -25,6 +25,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
 - [Persistence I/O fault validation](PERSISTENCE_IO_FAULT_VALIDATION.md):
   deterministic write/flush/rename errors, partial writes and recovery-safe retries,
   including a reproduced temporary-state rollback and its repair.
+- [Uncertain commit and retry validation](UNCERTAIN_COMMIT_RETRY_VALIDATION.md):
+  chain quarantine, HTTP readiness, original signed-byte retries and refetch of
+  complete but uncommitted blocks after restart.
 
 ## Provenance after historical sanitization
 
