@@ -102,6 +102,171 @@ async fn receipt_json(node: &Running, path: &str) -> serde_json::Value {
     value
 }
 
+#[tokio::test]
+async fn durable_pending_admission_and_post_commit_failure_reconcile_after_restart() {
+    let root = std::env::temp_dir().join(format!("aegis-durable-rpc-{}", std::process::id()));
+    let home = root.join("node");
+    let f = retry_fixture::fixture();
+    aegis_chain::Chain::initialize(&home, &f.genesis, &f.state).unwrap();
+    let node = start(&home).await;
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        aegis_storage::load_pending(&home).unwrap(),
+        vec![f.transactions[0].clone()]
+    );
+    std::fs::create_dir(home.join("pool.bin.tmp")).unwrap();
+    let (code, error) = raw_rpc(&node, "POST", "/tx", &f.transactions[1], false).await;
+    assert_eq!(code, 503);
+    assert!(error.contains("uncertain"));
+    let failed = status_of(&node).await;
+    assert!(!failed.storage_ready && failed.paused && !failed.synced);
+    assert_eq!(failed.height, 0);
+    assert_eq!(failed.mempool_txs, 1);
+    assert_eq!(failed.sync_state, "storage_fault");
+    assert_eq!(failed.invalid_blocks, 0);
+    let txid = aegis_chain::transaction_identity(&f.transactions[0])
+        .unwrap()
+        .transaction_id;
+    for path in [
+        "/health".to_string(),
+        format!("/tx/{txid}"),
+        format!("/account/{}/nonce/0", f.sender),
+        format!("/account/{}", f.sender),
+    ] {
+        assert_eq!(raw_rpc(&node, "GET", &path, b"", false).await.0, 503);
+    }
+    assert_eq!(
+        raw_rpc(&node, "POST", "/admin/resume", b"", true).await.0,
+        503
+    );
+    std::fs::remove_dir(home.join("pool.bin.tmp")).unwrap();
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[1], false)
+            .await
+            .0,
+        503
+    );
+    assert_eq!(
+        raw_rpc(&node, "POST", "/admin/mine", b"", true).await.0,
+        503
+    );
+    stop(node).await;
+    let node = start(&home).await;
+    assert_eq!(status_of(&node).await.mempool_txs, 1);
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", &f.transactions[1], false)
+            .await
+            .0,
+        200
+    );
+    stop(node).await;
+    let node = start(&home).await;
+    assert_eq!(status_of(&node).await.mempool_txs, 2);
+    assert_eq!(aegis_storage::load_pending(&home).unwrap(), f.transactions);
+    // Chain publication succeeds, then pool removal cannot publish. A 503 must
+    // not undo the canonical block or report it as invalid.
+    std::fs::create_dir(home.join("pool.bin.tmp")).unwrap();
+    assert_eq!(
+        raw_rpc(&node, "POST", "/admin/mine", b"", true).await.0,
+        503
+    );
+    let committed = status_of(&node).await;
+    assert_eq!(committed.height, 1);
+    assert_eq!(committed.mempool_txs, 0);
+    assert!(!committed.storage_ready && committed.paused);
+    assert_eq!(committed.invalid_blocks, 0);
+    assert_eq!(aegis_storage::load_pending(&home).unwrap(), f.transactions);
+    stop(node).await;
+    std::fs::remove_dir(home.join("pool.bin.tmp")).unwrap();
+    let node = start(&home).await;
+    assert!(status_of(&node).await.storage_ready);
+    assert_eq!(status_of(&node).await.mempool_txs, 0);
+    assert!(aegis_storage::load_pending(&home).unwrap().is_empty());
+    for (index, tx) in f.transactions.iter().enumerate() {
+        let id = aegis_chain::transaction_identity(tx)
+            .unwrap()
+            .transaction_id;
+        let receipt = receipt_json(&node, &format!("/tx/{id}")).await;
+        assert_eq!(receipt["status"], "canonical");
+        assert_eq!(receipt["canonical"]["transaction_index"], index);
+        assert_eq!(raw_rpc(&node, "POST", "/tx", tx, false).await.0, 422);
+    }
+    stop(node).await;
+    let chain = aegis_chain::Chain::open(&home).unwrap();
+    assert_eq!(chain.state().account(f.sender).unwrap().nonce(), 2);
+    assert_eq!(
+        chain.state().account(f.recipient).unwrap().balance(),
+        Amount::new(2)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn peer_pending_write_failures_do_not_blame_honest_admission_or_blocks() {
+    let root = std::env::temp_dir().join(format!("aegis-durable-peer-{}", std::process::id()));
+    let source_home = root.join("source");
+    let follower_home = root.join("follower");
+    let f = retry_fixture::fixture();
+    aegis_chain::Chain::initialize(&source_home, &f.genesis, &f.state).unwrap();
+    bootstrap(&source_home, &follower_home).unwrap();
+    let source = start(&source_home).await;
+    let follower = start(&follower_home).await;
+    std::fs::create_dir(follower_home.join("pool.bin.tmp")).unwrap();
+    assert_eq!(
+        raw_rpc(&source, "POST", "/tx", &f.transactions[0], false)
+            .await
+            .0,
+        200
+    );
+    pin_both(&source, &follower).await;
+    wait_status(&follower, |s| !s.storage_ready && s.paused && s.peers == 0).await;
+    let failed = status_of(&follower).await;
+    assert_eq!(failed.height, 0);
+    assert_eq!(failed.mempool_txs, 0);
+    assert_eq!(failed.invalid_blocks, 0);
+    assert_eq!(failed.peer_violations, 0);
+    stop(follower).await;
+    std::fs::remove_dir(follower_home.join("pool.bin.tmp")).unwrap();
+    let follower = start(&follower_home).await;
+    pin_both(&source, &follower).await;
+    wait_status(&follower, |s| {
+        s.storage_ready && s.synced && s.mempool_txs == 1
+    })
+    .await;
+    assert_eq!(
+        aegis_storage::load_pending(&follower_home).unwrap(),
+        vec![f.transactions[0].clone()]
+    );
+    std::fs::create_dir(follower_home.join("pool.bin.tmp")).unwrap();
+    assert!(raw_rpc(&source, "POST", "/admin/mine", b"", true)
+        .await
+        .1
+        .starts_with("mined "));
+    wait_status(&follower, |s| !s.storage_ready && s.paused && s.peers == 0).await;
+    let failed = status_of(&follower).await;
+    assert_eq!(failed.height, 1);
+    assert_eq!(failed.mempool_txs, 0);
+    assert_eq!(failed.invalid_blocks, 0);
+    assert_eq!(failed.peer_violations, 0);
+    stop(follower).await;
+    std::fs::remove_dir(follower_home.join("pool.bin.tmp")).unwrap();
+    let follower = start(&follower_home).await;
+    pin_both(&source, &follower).await;
+    wait_status(&follower, |s| s.storage_ready && s.synced && s.height == 1).await;
+    assert_eq!(status_of(&follower).await.mempool_txs, 0);
+    assert!(aegis_storage::load_pending(&follower_home)
+        .unwrap()
+        .is_empty());
+    stop(follower).await;
+    stop(source).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn receipt_branch(
     f: &retry_fixture::Fixture,
     tx: Option<&Vec<u8>>,

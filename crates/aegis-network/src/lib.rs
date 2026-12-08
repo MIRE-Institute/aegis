@@ -18,6 +18,7 @@ mod rpc;
 mod tls;
 
 pub use identity::cert_path;
+pub use mempool::{Mempool, Reject};
 pub use node::{bootstrap, peer_identity, run, run_blocking, Bound, NetConfig, Seed};
 
 use aegis_chain::ChainError;
@@ -28,6 +29,8 @@ pub enum NetError {
     Io(#[from] std::io::Error),
     #[error("chain: {0}")]
     Chain(#[from] ChainError),
+    #[error("pending commit uncertain; restart required: {0}")]
+    PendingStorage(std::io::Error),
     #[error("tls: {0}")]
     Tls(String),
     #[error("crypto: {0}")]

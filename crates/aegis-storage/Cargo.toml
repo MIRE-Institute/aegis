@@ -12,6 +12,7 @@ aegis-primitives.workspace = true
 aegis-codec.workspace = true
 aegis-state.workspace = true
 thiserror.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 aegis-policy.workspace = true

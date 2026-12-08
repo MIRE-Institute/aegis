@@ -92,6 +92,9 @@ pub struct Receipt {
 }
 impl Receipt {
     pub fn new(chain: &Chain, pool: &Mempool, id: HashPair) -> Result<Self, ChainError> {
+        if !pool.storage_ready() {
+            return Err(ChainError::StorageUnavailable);
+        }
         let receipt = chain.transaction_receipt(id)?;
         let identity = receipt.identity.or_else(|| pool.identity(id));
         let conflict = match identity {
@@ -155,6 +158,9 @@ impl NonceReceipt {
         subject: HashPair,
         nonce: u64,
     ) -> Result<Self, ChainError> {
+        if !pool.storage_ready() {
+            return Err(ChainError::StorageUnavailable);
+        }
         let canonical = chain.canonical_nonce(subject, nonce)?;
         Ok(Self {
             checkpoint: Checkpoint::new(chain),

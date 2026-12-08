@@ -368,3 +368,74 @@ fn unrecoverable_candidates_fail_closed_and_creation_does_not_overwrite_recovery
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn pending_snapshots_preserve_acknowledged_entries_at_every_write_failure() {
+    let old = vec![vec![0x31; 32]];
+    let new = vec![old[0].clone(), vec![0x72; 48]];
+    let encoded = super::pending::encode(new.iter().map(Vec::as_slice)).unwrap();
+    let trace_dir = scratch();
+    let mut trace = FaultFs::default();
+    write_atomic_with(
+        &mut trace,
+        &trace_dir.join("pool.bin"),
+        &trace_dir.join("pool.bin.tmp"),
+        &encoded,
+    )
+    .unwrap();
+    let publication = trace
+        .events
+        .iter()
+        .position(|s| s == "rename:pool.bin.tmp->pool.bin")
+        .unwrap();
+    let mut cases = 0;
+    for existing in [false, true] {
+        for at in 0..trace.events.len() {
+            let mut modes = vec![Mode::Before, Mode::After];
+            if trace.events[at].starts_with("write:") {
+                modes.push(Mode::PartialWrite);
+            }
+            for mode in modes {
+                let dir = scratch();
+                if existing {
+                    save_pending(&dir, old.iter().map(Vec::as_slice)).unwrap();
+                }
+                let mut io = FaultFs {
+                    failure: Some((at, mode)),
+                    ..Default::default()
+                };
+                assert!(write_atomic_with(
+                    &mut io,
+                    &dir.join("pool.bin"),
+                    &dir.join("pool.bin.tmp"),
+                    &encoded
+                )
+                .is_err());
+                assert_eq!(io.events, trace.events[..=at]);
+                let published = at > publication || (at == publication && mode == Mode::After);
+                let loaded = load_pending(&dir);
+                if published {
+                    assert_eq!(loaded.unwrap(), new);
+                } else if existing {
+                    assert_eq!(loaded.unwrap(), old);
+                } else if dir.join("pool.bin.tmp").exists() {
+                    assert!(loaded.is_err());
+                } else {
+                    assert!(loaded.unwrap().is_empty());
+                }
+                if existing || published {
+                    save_pending(&dir, new.iter().map(Vec::as_slice)).unwrap();
+                    assert_eq!(load_pending(&dir).unwrap(), new);
+                }
+                fs::remove_dir_all(dir).unwrap();
+                cases += 1;
+            }
+        }
+    }
+    #[cfg(windows)]
+    assert_eq!(cases, 26);
+    #[cfg(unix)]
+    assert_eq!(cases, 34);
+    println!("pending_snapshot_fault_cases={cases}");
+    fs::remove_dir_all(trace_dir).unwrap();
+}

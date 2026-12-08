@@ -102,6 +102,7 @@ dependencies = [
  "aegis-policy",
  "aegis-primitives",
  "aegis-state",
+ "aegis-storage",
  "aegis-wallet",
  "clap",
  "serde_json",
@@ -145,6 +146,7 @@ dependencies = [
  "aegis-policy",
  "aegis-primitives",
  "aegis-state",
+ "sha2 0.10.9",
  "thiserror",
 ]
 

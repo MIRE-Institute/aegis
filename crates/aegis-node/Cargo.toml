@@ -20,6 +20,7 @@ aegis-primitives.workspace = true
 aegis-crypto.workspace = true
 aegis-policy.workspace = true
 aegis-state.workspace = true
+aegis-storage.workspace = true
 aegis-codec.workspace = true
 aegis-ledger.workspace = true
 aegis-chain.workspace = true

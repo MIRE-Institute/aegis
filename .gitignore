@@ -25,7 +25,7 @@ __pycache__/
 /deploy/testnet/data/
 **/genesis.bin
 **/state.bin*
-**/pool.bin
+**/pool.bin*
 **/blocks/
 **/snapshots/
 **/seeds.txt

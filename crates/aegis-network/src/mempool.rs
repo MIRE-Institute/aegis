@@ -6,17 +6,21 @@
 //! a transaction that is already pooled. There is no replace-by-fee.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::Path;
 
-use aegis_codec::{Decoder, Encoder};
 use aegis_crypto::commit;
 use aegis_ledger::{apply, decode_transaction};
 use aegis_primitives::{domain, HashPair, MAX_TX_BYTES};
 use aegis_state::LedgerState;
 
-pub const MAX_POOL_BYTES: usize = 128 * 1024 * 1024;
+// Shared real signer fixture; integration-only variants are unused here.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/retry_fixture.rs"]
+mod signed;
+
+pub const MAX_POOL_BYTES: usize = aegis_storage::MAX_PENDING_BYTES;
 pub const MAX_PENDING_PER_ACCOUNT: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,18 +33,43 @@ pub enum Reject {
     Conflict,
 }
 
-#[derive(Debug, Default)]
+/// Single-writer pool. Reload an existing home before admitting new entries.
+#[derive(Debug)]
 pub struct Mempool {
     items: BTreeMap<HashPair, Vec<u8>>,
     by_account: BTreeMap<HashPair, usize>,
     bytes: usize,
     identities: BTreeMap<HashPair, aegis_chain::TransactionIdentity>,
     slots: BTreeMap<(HashPair, u64), HashPair>,
+    storage_failed: bool,
+    dirty: bool,
+}
+
+impl Default for Mempool {
+    fn default() -> Self {
+        Self {
+            items: BTreeMap::new(),
+            by_account: BTreeMap::new(),
+            bytes: 0,
+            identities: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            storage_failed: false,
+            dirty: true,
+        }
+    }
 }
 
 impl Mempool {
+    pub fn storage_ready(&self) -> bool {
+        !self.storage_failed
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     pub fn byte_len(&self) -> usize {
@@ -88,6 +117,9 @@ impl Mempool {
     }
 
     pub fn admit(&mut self, state: &LedgerState, bytes: &[u8]) -> Result<HashPair, Reject> {
+        if !self.storage_ready() {
+            return Err(Reject::StorageUnavailable);
+        }
         let tx = decode_transaction(bytes).map_err(|_| Reject::Invalid)?;
         if tx.intent.network_id != state.network_id() {
             return Err(Reject::Invalid);
@@ -96,12 +128,15 @@ impl Mempool {
         if self.items.contains_key(&id) {
             return Err(Reject::Duplicate);
         }
+        if self.items.len() >= aegis_storage::MAX_PENDING_TRANSACTIONS {
+            return Err(Reject::Full);
+        }
         let pending = self
             .by_account
             .get(&tx.intent.subject)
             .copied()
             .unwrap_or(0);
-        quota_allows(self.bytes, pending, bytes.len())?;
+        quota_allows(self.bytes + 4 * self.items.len(), pending, bytes.len())?;
         let staged = self.staged(state)?;
         let expected = staged
             .account(tx.intent.subject)
@@ -125,6 +160,33 @@ impl Mempool {
         self.items.insert(id, bytes.to_vec());
         self.identities.insert(id, identity);
         self.slots.insert((identity.subject, identity.nonce), id);
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn admit_durable(
+        &mut self,
+        home: &Path,
+        state: &LedgerState,
+        bytes: &[u8],
+    ) -> Result<HashPair, Reject> {
+        self.admit_with(home, state, bytes, |pool, home| pool.store(home))
+    }
+
+    fn admit_with(
+        &mut self,
+        home: &Path,
+        state: &LedgerState,
+        bytes: &[u8],
+        save: impl FnOnce(&mut Self, &Path) -> io::Result<()>,
+    ) -> Result<HashPair, Reject> {
+        let id = self.admit(state, bytes)?;
+        if let Err(err) = save(self, home) {
+            tracing::error!(%err,"pending admission persistence uncertain; restart required");
+            self.take(id);
+            self.storage_failed = true;
+            return Err(Reject::StorageUnavailable);
+        }
         Ok(id)
     }
 
@@ -152,6 +214,8 @@ impl Mempool {
     }
 
     pub fn revalidate(&mut self, state: &LedgerState) {
+        let before: Vec<_> = self.items.keys().copied().collect();
+        let was_dirty = self.dirty;
         let mut txs: Vec<Vec<u8>> = std::mem::take(&mut self.items).into_values().collect();
         self.by_account.clear();
         self.bytes = 0;
@@ -161,48 +225,58 @@ impl Mempool {
         for tx in txs {
             let _ = self.admit(state, &tx);
         }
+        self.dirty = was_dirty || !before.iter().eq(self.items.keys());
     }
 
     pub fn reload(&mut self, home: &Path, state: &LedgerState) -> io::Result<()> {
-        let path = home.join("pool.bin");
-        if !path.exists() {
-            return Ok(());
-        }
-        let meta = fs::metadata(&path)?;
-        if meta.len() > MAX_POOL_BYTES as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "pool file exceeds 128 MiB",
+        if !self.storage_ready() {
+            return Err(io::Error::other(
+                "pending storage unavailable; restart required",
             ));
         }
-        let bytes = fs::read(path)?;
-        let mut dec = Decoder::new(&bytes);
-        let mut txs = Vec::new();
-        while dec.remaining() > 0 {
-            match dec.bytes(MAX_TX_BYTES) {
-                Ok(tx) => txs.push(tx.to_vec()),
-                Err(_) => break,
+        let mut txs = match aegis_storage::load_pending(home) {
+            Ok(txs) => txs,
+            Err(err) => {
+                self.storage_failed = true;
+                return Err(io::Error::other(err));
             }
-        }
+        };
+        txs.sort_by_key(|tx| tx_order(tx));
+        let mut loaded = Self::default();
         for tx in txs {
-            let _ = self.admit(state, &tx);
+            let _ = loaded.admit(state, &tx);
         }
+        loaded.dirty = true;
+        *self = loaded;
         Ok(())
     }
 
-    pub fn store(&self, home: &Path) -> io::Result<()> {
-        let mut enc = Encoder::new();
-        for tx in self.items.values() {
-            enc.bytes(tx)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    pub fn store(&mut self, home: &Path) -> io::Result<()> {
+        if !self.storage_ready() {
+            return Err(io::Error::other(
+                "pending storage unavailable; restart required",
+            ));
         }
-        fs::write(home.join("pool.bin"), enc.finish())
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Err(err) =
+            aegis_storage::save_pending(home, self.ordered().into_iter().map(Vec::as_slice))
+        {
+            self.storage_failed = true;
+            return Err(io::Error::other(format!(
+                "pending commit uncertain; restart required: {err}"
+            )));
+        }
+        self.dirty = false;
+        Ok(())
     }
 
     fn take(&mut self, id: HashPair) {
         let Some(tx) = self.items.remove(&id) else {
             return;
         };
+        self.dirty = true;
         self.bytes = self.bytes.saturating_sub(tx.len());
         if let Some(identity) = self.identities.remove(&id) {
             self.slots.remove(&(identity.subject, identity.nonce));
@@ -259,7 +333,7 @@ pub fn quota_allows(
     if account_pending >= MAX_PENDING_PER_ACCOUNT {
         return Err(Reject::Full);
     }
-    if pooled_bytes.saturating_add(incoming) > MAX_POOL_BYTES {
+    if pooled_bytes.saturating_add(incoming).saturating_add(4) > MAX_POOL_BYTES {
         return Err(Reject::Full);
     }
     Ok(())
@@ -268,6 +342,66 @@ pub fn quota_allows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_pending_admission_rolls_back_memory_and_reopens_selected_snapshot() {
+        let f = signed::fixture();
+        for published in [false, true] {
+            let home = std::env::temp_dir().join(format!(
+                "aegis-pool-unit-{}-{published}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&home).unwrap();
+            let mut pool = Mempool::default();
+            let first = pool
+                .admit_durable(&home, &f.state, &f.transactions[0])
+                .unwrap();
+            let second = aegis_chain::transaction_identity(&f.transactions[1])
+                .unwrap()
+                .transaction_id;
+            let before = pool.byte_len();
+            assert_eq!(
+                pool.admit_with(&home, &f.state, &f.transactions[1], |pool, home| {
+                    if published {
+                        pool.store(home)?;
+                    }
+                    Err(io::Error::other("lost pending acknowledgement"))
+                }),
+                Err(Reject::StorageUnavailable)
+            );
+            assert!(!pool.storage_ready());
+            assert_eq!(pool.len(), 1);
+            assert_eq!(pool.byte_len(), before);
+            assert!(pool.contains(first) && !pool.contains(second));
+            assert!(pool.identity(second).is_none() && pool.pending_nonce(f.sender, 1).is_none());
+            assert_eq!(
+                pool.admit_durable(&home, &f.state, &f.transactions[1]),
+                Err(Reject::StorageUnavailable)
+            );
+            assert!(pool.store(&home).is_err());
+            assert!(pool.reload(&home, &f.state).is_err());
+            let mut reopened = Mempool::default();
+            reopened.reload(&home, &f.state).unwrap();
+            assert!(reopened.contains(first));
+            assert_eq!(reopened.contains(second), published);
+            assert_eq!(reopened.pending_nonce(f.sender, 1).is_some(), published);
+            if !published {
+                reopened
+                    .admit_durable(&home, &f.state, &f.transactions[1])
+                    .unwrap();
+            }
+            assert_eq!(reopened.len(), 2);
+            let mut corrupt = std::fs::read(home.join("pool.bin")).unwrap();
+            *corrupt.last_mut().unwrap() ^= 1;
+            std::fs::write(home.join("pool.bin"), &corrupt).unwrap();
+            assert!(reopened.reload(&home, &f.state).is_err());
+            assert!(!reopened.storage_ready());
+            assert_eq!(reopened.len(), 2);
+            assert!(reopened.store(&home).is_err());
+            assert_eq!(std::fs::read(home.join("pool.bin")).unwrap(), corrupt);
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
 
     #[test]
     fn inventory_rotates_without_unbounded_advertisements() {

@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use aegis_chain::Chain;
-use aegis_codec::{Decoder, Encoder};
 use aegis_crypto::algorithm_info;
 use aegis_ledger::{
     apply, establish, prepare, seal_prepared, signing_message, ConsensusParams, Draft, GenesisSpec,
@@ -19,7 +18,7 @@ use aegis_ledger::{
 use aegis_policy::Policy;
 use aegis_primitives::{
     decode_account, encode_account, hex_decode, hex_encode, AlgorithmId, Amount, Family, HashPair,
-    NetworkId, Role, DEVNET_HRP, DEVNET_NETWORK_ID, MAX_TX_BYTES, TESTNET_HRP, TESTNET_NETWORK_ID,
+    NetworkId, Role, DEVNET_HRP, DEVNET_NETWORK_ID, TESTNET_HRP, TESTNET_NETWORK_ID,
 };
 use aegis_state::{descriptor, FeeSchedule, LedgerState, Status, DEVNET_TIMELOCK};
 use aegis_wallet::{generate_and_write, open_vault, OpenedVault};
@@ -765,17 +764,16 @@ fn finish(
     mine: bool,
 ) -> Result<(), CliError> {
     if !mine {
-        let mut preview = chain.state().clone();
-        preview.advance_for_block().map_err(show)?;
-        let outcome = apply(&preview, bytes).map_err(reject)?;
-        let mut pooled = read_pool(home)?;
-        if !pooled.iter().any(|tx| tx == bytes) {
-            pooled.push(bytes.to_vec());
-        }
-        write_pool(home, &pooled)?;
+        let mut pool = aegis_network::Mempool::default();
+        pool.reload(home, chain.state()).map_err(io)?;
+        pool.admit_durable(home,chain.state(),bytes).map_err(|err| match err {
+            aegis_network::Reject::StorageUnavailable=>fail("pending admission unavailable or uncertain; preserve original signed bytes and reopen before retrying"),
+            other=>reject(format!("pending admission: {other:?}")),
+        })?;
+        let identity = aegis_chain::transaction_identity(bytes).map_err(show)?;
         println!("result: accepted");
-        println!("intent_id: {}", outcome.intent_id);
-        println!("witness_id: {}", outcome.witness_id);
+        println!("intent_id: {}", identity.intent_id);
+        println!("witness_id: {}", identity.transaction_id);
         println!("mined: false");
         Ok(())
     } else {
@@ -825,25 +823,15 @@ fn select_transactions(
 }
 
 fn read_pool(home: &Path) -> Result<Vec<Vec<u8>>, CliError> {
-    let path = home.join("pool.bin");
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let bytes = fs::read(path).map_err(io)?;
-    let mut dec = Decoder::new(&bytes);
-    let mut out = Vec::new();
-    while dec.remaining() > 0 {
-        out.push(dec.bytes(MAX_TX_BYTES).map_err(show)?.to_vec());
-    }
-    Ok(out)
+    aegis_storage::load_pending(home).map_err(show)
 }
 
 fn write_pool(home: &Path, txs: &[Vec<u8>]) -> Result<(), CliError> {
-    let mut enc = Encoder::new();
-    for tx in txs {
-        enc.bytes(tx).map_err(show)?;
-    }
-    fs::write(home.join("pool.bin"), enc.finish()).map_err(io)
+    aegis_storage::save_pending(home, txs.iter().map(Vec::as_slice)).map_err(|err| {
+        fail(format!(
+            "pending commit uncertain; preserve original signed bytes and reopen: {err}"
+        ))
+    })
 }
 
 fn print_tip(chain: &Chain) {

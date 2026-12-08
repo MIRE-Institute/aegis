@@ -31,7 +31,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 mod filesystem;
+mod pending;
 use filesystem::{FileSystem, OsFs};
+pub use pending::{load_pending, save_pending, MAX_PENDING_BYTES, MAX_PENDING_TRANSACTIONS};
 
 use aegis_codec::{Decoder, Encoder};
 use aegis_primitives::HashPair;
@@ -409,6 +411,8 @@ fn create_payload(path: &Path) -> Result<File, StoreError> {
 
 #[cfg(test)]
 mod fault_tests;
+#[cfg(test)]
+mod pending_tests;
 
 #[cfg(test)]
 mod tests {

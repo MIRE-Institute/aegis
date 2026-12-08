@@ -314,7 +314,8 @@ async fn submit_tx(
     match hub.submit_tx(&body).await {
         Ok(id) => Ok((StatusCode::OK, format!("accepted {id}\n"))),
         Err(crate::mempool::Reject::Full) => Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(crate::mempool::Reject::StorageUnavailable) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(crate::mempool::Reject::StorageUnavailable) => Ok((StatusCode::SERVICE_UNAVAILABLE,
+            "pending admission unavailable or uncertain; preserve original signed bytes and restart after repair\n".to_string())),
         Err(_) => Ok((StatusCode::UNPROCESSABLE_ENTITY, "rejected\n".to_string())),
     }
 }
@@ -363,6 +364,10 @@ async fn mine(
     let request = parse_mine(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     match hub.mine_with(request).await {
         Ok(text) => Ok((StatusCode::OK, text)),
+        Err(NetError::PendingStorage(err)) => Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("error: pending commit uncertain; restart required: {err}\n"),
+        )),
         Err(NetError::Chain(err)) if err.is_storage_failure() => {
             Ok((StatusCode::SERVICE_UNAVAILABLE, format!("error: {err}\n")))
         }

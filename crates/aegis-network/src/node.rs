@@ -333,6 +333,8 @@ pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
     let chain = Chain::open(&cfg.home)?;
     let mut pool = Mempool::default();
     pool.reload(&cfg.home, chain.state())?;
+    // Reconcile and promote legacy bytes before any listener can acknowledge.
+    pool.store(&cfg.home).map_err(NetError::PendingStorage)?;
     let identity = ensure_identity(&cfg.home)?;
     let token = identity::load_token(&cfg.home)?;
     let mut seeds = load_seeds(&cfg.home)?;
@@ -481,7 +483,8 @@ impl Hub {
             .connected
             .values()
             .any(|peer| chain.prefers(peer.work, peer.tip));
-        let sync_state = if !chain.storage_ready() {
+        let storage_ready = chain.storage_ready() && pool.storage_ready();
+        let sync_state = if !storage_ready {
             SyncState::StorageFault
         } else if paused || connected == 0 {
             SyncState::Isolated
@@ -494,7 +497,7 @@ impl Hub {
         let protocol_violations = stats.malformed_frames.saturating_add(peer_violations);
         let admission = self.admission.snapshot();
         Status {
-            storage_ready: chain.storage_ready(),
+            storage_ready,
             height: chain.height(),
             tip: chain.tip_id().to_string(),
             work: hex_encode(&chain.work_bytes()),
@@ -538,7 +541,7 @@ impl Hub {
 
     pub async fn block(&self, id: HashPair) -> Result<Option<(u64, HashPair, u64)>, NetError> {
         let chain = self.chain.lock().await;
-        if !chain.storage_ready() {
+        if !chain.storage_ready() || !self.storage_ready() {
             return Err(ChainError::StorageUnavailable.into());
         }
         Ok(chain
@@ -548,7 +551,7 @@ impl Hub {
 
     pub async fn account(&self, id: HashPair) -> Result<Option<(u128, u64)>, NetError> {
         let chain = self.chain.lock().await;
-        if !chain.storage_ready() {
+        if !chain.storage_ready() || !self.storage_ready() {
             return Err(ChainError::StorageUnavailable.into());
         }
         Ok(chain
@@ -564,10 +567,17 @@ impl Hub {
             return Err(Reject::StorageUnavailable);
         }
         let mut pool = self.pool.lock().await;
-        let id = pool.admit(chain.state(), bytes)?;
-        let _ = pool.store(&self.home);
+        let admitted = pool.admit_durable(&self.home, chain.state(), bytes);
+        let failed = !pool.storage_ready();
+        if failed {
+            self.storage_fault.store(true, AtomicOrdering::Release);
+        }
         drop(pool);
         drop(chain);
+        if failed {
+            self.halt_storage().await;
+        }
+        let id = admitted?;
         gossip(self, Message::TxInv(vec![id]), None).await;
         Ok(id)
     }
@@ -604,7 +614,11 @@ impl Hub {
                 return Err(ChainError::StorageUnavailable.into());
             }
             let mut pool = self.pool.lock().await;
-            let _ = pool.reload(&self.home, chain.state());
+            if !pool.storage_ready() {
+                return Err(NetError::PendingStorage(std::io::Error::other(
+                    "pending storage unavailable; restart required",
+                )));
+            }
             let parent = request.parent.unwrap_or_else(|| chain.tip_id());
             if parent != chain.genesis_id() && !chain.has_block(parent) {
                 return Err(NetError::Msg("unknown parent"));
@@ -634,7 +648,13 @@ impl Hub {
                 };
             pool.remove(&txs);
             let restored = reconcile_pool(&mut pool, &chain, &before);
-            let _ = pool.store(&self.home);
+            if let Err(err) = pool.store(&self.home) {
+                self.storage_fault.store(true, AtomicOrdering::Release);
+                drop(pool);
+                drop(chain);
+                self.halt_storage().await;
+                return Err(NetError::PendingStorage(err));
+            }
             (
                 format!("mined {} {}\n", outcome.height, outcome.id),
                 restored,
@@ -673,7 +693,7 @@ impl Hub {
 
     pub async fn set_paused(&self, paused: bool) -> bool {
         let chain = self.chain.lock().await;
-        if !paused && !chain.storage_ready() {
+        if !paused && (!chain.storage_ready() || !self.storage_ready()) {
             return false;
         }
         let _ = self.pause.send(paused);
@@ -1344,7 +1364,11 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
                 match chain.ingest(bytes, Some(unix_now())) {
                     Ok(outcome) => {
                         let restored = reconcile_pool(&mut pool, &chain, &before);
-                        let _ = pool.store(&hub.home);
+                        if let Err(err) = pool.store(&hub.home) {
+                            tracing::error!(%err,"local pool persistence failed; restart required");
+                            storage_failed = true;
+                            hub.storage_fault.store(true, AtomicOrdering::Release);
+                        }
                         Some((outcome, restored))
                     }
                     Err(ChainError::Future) => None,
@@ -1422,12 +1446,18 @@ async fn on_message(hub: &Hub, peer_id: HashPair, fetch: &mut Fetch, message: Me
                     return handled;
                 }
                 let mut pool = hub.pool.lock().await;
-                pool.admit(chain.state(), &bytes)
+                let result = pool.admit_durable(&hub.home, chain.state(), &bytes);
+                if !pool.storage_ready() {
+                    hub.storage_fault.store(true, AtomicOrdering::Release);
+                }
+                result
             };
             match admitted {
                 Ok(id) => {
-                    let _ = hub.pool.lock().await.store(&hub.home);
                     gossip(hub, Message::TxInv(vec![id]), Some(peer_id)).await;
+                }
+                Err(Reject::StorageUnavailable) => {
+                    hub.halt_storage().await;
                 }
                 Err(Reject::Invalid) => {
                     lock_stats(&hub.stats).invalid_txs += 1;
