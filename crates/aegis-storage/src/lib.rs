@@ -6,6 +6,11 @@
 //! file is the commit point: a heavier block file is not adopted on open.
 //! The easy devnet target does not authenticate the disk.
 //!
+//! Open is read-only. Before a later commit reuses recovery files, a fallback
+//! selected from temporary/backup storage is protected under the primary name
+//! through separate repair staging. An I/O error can still follow publication;
+//! callers must reopen before interpreting an uncertain higher-level outcome.
+//!
 //! # Durability
 //!
 //! [`durability_guarantee`] is the contract. A failed flush is an error. On
@@ -23,8 +28,10 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
+mod filesystem;
+use filesystem::{FileSystem, OsFs};
 
 use aegis_codec::{Decoder, Encoder};
 use aegis_primitives::HashPair;
@@ -35,6 +42,8 @@ pub const STATE_FILE: &str = "state.bin";
 pub const BAK_FILE: &str = "state.bin.bak";
 pub const TMP_FILE: &str = "state.bin.tmp";
 const TIP_MAGIC: &[u8; 12] = b"AEGISTIP0001";
+// Never a recovery candidate: a failed repair must leave the original candidate intact.
+const REPAIR_FILE: &str = "state.bin.repair";
 
 /// Canonical chain committed together with the post-state of its tip.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,10 +123,13 @@ impl Store {
     pub fn create(dir: &Path, genesis: &[u8], state: &LedgerState) -> Result<Self, StoreError> {
         fs::create_dir_all(dir)?;
         fs::create_dir_all(dir.join("vaults"))?;
-        if dir.join(STATE_FILE).exists() {
+        if [STATE_FILE, TMP_FILE, BAK_FILE]
+            .iter()
+            .any(|name| dir.join(name).exists())
+        {
             return Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                "state.bin already exists",
+                "state or recovery candidate already exists",
             )));
         }
         write_atomic(&dir.join(GENESIS_FILE), genesis)?;
@@ -158,29 +170,67 @@ impl Store {
         tip: &Tip,
         stop: CommitPhase,
     ) -> Result<(), StoreError> {
+        self.commit_with(&mut OsFs, state, tip, stop)
+    }
+
+    fn commit_with<F: FileSystem>(
+        &self,
+        io: &mut F,
+        state: &LedgerState,
+        tip: &Tip,
+        stop: CommitPhase,
+    ) -> Result<(), StoreError> {
         let bytes = encode_committed(state, tip)?;
+        self.protect_recovered_with(io)?;
         let tmp = self.dir.join(TMP_FILE);
         let primary = self.dir.join(STATE_FILE);
         let bak = self.dir.join(BAK_FILE);
-        write_payload(&tmp, &bytes)?;
+        write_payload_with(io, &tmp, &bytes)?;
         // Unix persists the temporary name before the commit can stop.
         // Windows has no supported directory flush; the payload flush above is the barrier.
         #[cfg(unix)]
-        sync_directory(&self.dir)?;
+        io.sync_dir(&self.dir)?;
         if stop == CommitPhase::AfterPayloadSync {
             return Ok(());
         }
         if primary.exists() {
-            fs::rename(&primary, &bak)?;
+            io.rename(&primary, &bak)?;
         }
         if stop == CommitPhase::AfterBackupRename {
             return Ok(());
         }
-        fs::rename(&tmp, &primary)?;
-        sync_published(&primary)?;
+        io.rename(&tmp, &primary)?;
+        sync_published_with(io, &primary)?;
         #[cfg(unix)]
-        sync_directory(&self.dir)?;
+        io.sync_dir(&self.dir)?;
         Ok(())
+    }
+
+    /// `open` remains read-only. Before reusing TMP or replacing BAK, protect
+    /// whichever valid fallback `open` would return under the primary name.
+    fn protect_recovered_with<F: FileSystem>(&self, io: &mut F) -> Result<(), StoreError> {
+        let primary = self.dir.join(STATE_FILE);
+        if fs::read(&primary)
+            .ok()
+            .is_some_and(|bytes| decode_committed(&bytes).is_ok())
+        {
+            return Ok(());
+        }
+        if ![STATE_FILE, TMP_FILE, BAK_FILE]
+            .iter()
+            .any(|name| self.dir.join(name).exists())
+        {
+            return Ok(()); // Initial creation has no prior committed state.
+        }
+        for name in [TMP_FILE, BAK_FILE] {
+            if let Ok(bytes) = fs::read(self.dir.join(name)) {
+                if decode_committed(&bytes).is_ok() {
+                    // A separate staging name avoids truncating the sole valid TMP.
+                    return write_atomic_with(io, &primary, &self.dir.join(REPAIR_FILE), &bytes);
+                }
+            }
+        }
+        Err(StoreError::Unrecoverable)
     }
 
     pub fn write_blob(&self, dir: &str, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
@@ -273,36 +323,49 @@ fn decode_committed(bytes: &[u8]) -> Result<(LedgerState, Tip), StoreError> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let tmp = path.with_extension("tmp");
-    write_payload(&tmp, bytes)?;
+    write_atomic_with(&mut OsFs, path, &tmp, bytes)
+}
+
+fn write_atomic_with<F: FileSystem>(
+    io: &mut F,
+    path: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    write_payload_with(io, tmp, bytes)?;
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            sync_directory(parent)?;
+            io.sync_dir(parent)?;
         }
     }
-    fs::rename(&tmp, path)?;
-    sync_published(path)?;
+    io.rename(tmp, path)?;
+    sync_published_with(io, path)?;
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            sync_directory(parent)?;
+            io.sync_dir(parent)?;
         }
     }
     Ok(())
 }
 
-fn write_payload(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    let mut file = create_payload(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+fn write_payload_with<F: FileSystem>(
+    io: &mut F,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let mut file = io.create(path)?;
+    io.write(path, &mut file, bytes)?;
+    io.sync(path, &file)?;
     Ok(())
 }
 
-fn sync_published(path: &Path) -> Result<(), StoreError> {
+fn sync_published_with<F: FileSystem>(io: &mut F, path: &Path) -> Result<(), StoreError> {
     // A read-only handle cannot flush on Windows: FlushFileBuffers returns
     // ERROR_ACCESS_DENIED (5). Open for write, without truncating.
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    file.sync_all()?;
+    let file = io.open_published(path)?;
+    io.sync(path, &file)?;
     Ok(())
 }
 
@@ -345,6 +408,9 @@ fn create_payload(path: &Path) -> Result<File, StoreError> {
 }
 
 #[cfg(test)]
+mod fault_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use aegis_policy::Policy;
@@ -352,7 +418,7 @@ mod tests {
     use aegis_state::{derive_account_id, Account, FeeSchedule, DEVNET_TIMELOCK};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn fixture() -> LedgerState {
+    pub(super) fn fixture() -> LedgerState {
         let spend = Policy::seal(
             Role::Spend,
             vec![
@@ -382,7 +448,7 @@ mod tests {
         .unwrap()
     }
 
-    fn scratch() -> PathBuf {
+    pub(super) fn scratch() -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -465,11 +531,12 @@ mod tests {
         torn[..12].fill(0);
         fs::write(dir.join(STATE_FILE), &torn).unwrap();
         let (_store, _, loaded, _) = Store::open(&dir).unwrap();
-        assert_eq!(loaded.height(), 0);
+        // The successful retry protected the recovered height-1 state as BAK.
+        assert_eq!(loaded.encode().unwrap(), later.encode().unwrap());
 
         fs::remove_file(dir.join(STATE_FILE)).unwrap();
         let (_store, _, loaded, _) = Store::open(&dir).unwrap();
-        assert_eq!(loaded.height(), 0);
+        assert_eq!(loaded.encode().unwrap(), later.encode().unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -535,7 +602,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn crash_tip() -> Tip {
+    pub(super) fn crash_tip() -> Tip {
         Tip {
             work: [7; 64],
             ids: vec![HashPair::from_bytes([8; 96])],
