@@ -18,6 +18,7 @@ use crate::NetError;
 
 #[derive(Serialize)]
 struct StatusBody {
+    build_revision: &'static str,
     height: u64,
     tip: String,
     work: String,
@@ -208,6 +209,7 @@ async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusC
     }
     let view = hub.status().await;
     Ok(Json(StatusBody {
+        build_revision: option_env!("AEGIS_BUILD_COMMIT").unwrap_or("unrecorded"),
         height: view.height,
         tip: view.tip,
         work: view.work,

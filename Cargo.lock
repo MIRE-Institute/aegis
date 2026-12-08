@@ -104,6 +104,7 @@ dependencies = [
  "aegis-state",
  "aegis-wallet",
  "clap",
+ "serde_json",
  "zeroize",
 ]
 

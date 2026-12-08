@@ -1,6 +1,8 @@
 /target
 **/*.vault
 .DS_Store
+__pycache__/
+*.pyc
 
 # Private laboratory evidence stays local. Publish reviewed summaries in docs/.
 /research/

@@ -1,7 +1,8 @@
 //! Bounded local transaction pool.
 //!
 //! Admission runs `aegis_ledger::apply` against the next block height. A
-//! future nonce is rejected rather than queued. The same nonce cannot replace
+//! nonce gap relative to the staged pool is rejected. Contiguous nonces can
+//! queue up to the account quota. The same nonce cannot replace
 //! a transaction that is already pooled. There is no replace-by-fee.
 
 use std::collections::BTreeMap;

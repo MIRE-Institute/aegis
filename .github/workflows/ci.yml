@@ -13,6 +13,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      - run: python3 -m unittest discover -s scripts -p test_network_workload.py
       - run: rustfmt --edition 2021 --check crates/aegis-ledger/tests/support/recovery_cases.rs
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Real SLH-DSA signing is exceptionally slow in debug builds. The full
