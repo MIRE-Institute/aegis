@@ -218,7 +218,11 @@ aegis --home /var/lib/aegis net run --rpc-public --config /etc/aegis/node.conf
 
 `--mine` produces blocks on an interval. The example uses 60000 ms. Devnet proof of work at the maximum target makes that interval the thing that paces blocks, not a search for a rare hash. Leave mining on one or a few operators. Every honest node still checks the blocks it receives.
 
-Public routes, rate-limited, are `GET /health`, `GET /status`, `GET /account/<id>`, `GET /block/<id>`, and `POST /tx`. Admin routes and `GET /metrics` are on the loopback admin port. A public bind refuses to serve them. Metrics are Prometheus text. Health is a small JSON document with `ok`, `height`, and `synced`.
+Public routes, rate-limited, are `GET /health`, `GET /status`, `GET /account/<id>`,
+`GET /block/<id>`, `GET /tx/<id>`, `GET /account/<id>/nonce/<nonce>`, and `POST /tx`.
+Admin routes and `GET /metrics` are on the loopback admin port. A public bind
+refuses to serve them. Metrics are Prometheus text. Health is a small JSON
+document with `ok`, `storage_ready`, `height`, `synced`, and `sync_state`.
 
 `GET /tx/<id>` reports exact signed-transaction inclusion, pending membership and
 canonical nonce conflicts. `GET /account/<id>/nonce/<nonce>` identifies the

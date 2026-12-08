@@ -218,6 +218,37 @@ and configuration hashes remained unchanged. The new node reported storage ready
 reconnected and advanced beyond the stopped checkpoint with zero observed invalid
 blocks or peer violations. No faults were injected into its live home.
 
+## Canonical transaction receipts and nonce conflicts: 2026-12-08
+
+Implementation `babcef1780ae0a22e751d9fb6eb4e4a5a3429beb` passed the complete
+locked release workspace suite on Windows x86-64 and Linux ARM64: **98 Rust tests
+each, zero failed, ignored or filtered**. Four Python checks passed per platform;
+Windows formatting, shared-fixture formatting and strict all-target Clippy passed.
+
+`GET /tx/<id>` and `GET /account/<subject>/nonce/<nonce>` expose exact canonical
+inclusion, local pending membership and competing canonical spenders at one
+returned checkpoint. Same-intent alternate witnesses differ from different
+intents using the same nonce. Stored side observations are capped at eight with
+total/truncation metadata; confirmations remain subject to reorganization and
+finality is explicitly unestablished. Derived indexes switch after successful
+save and rebuild from the selected checkpoint. Uncertain storage gates both
+endpoints with 503; corrupted canonical bodies fail closed on reopen.
+
+Genuine signed tests exercise pending/reload/mining, more than eight competing
+observations, empty-branch removal, same/different-intent conflicts, return to
+the original transfer, restart, bounded inputs and checkpoint consistency.
+Separate chain tests check speculative receipt rollback after an uncertain
+reorganization and body-root corruption. See [ADR 0019](adr/0019-canonical-transaction-receipts.md)
+and the [public report](research/CANONICAL_RECEIPT_VALIDATION.md) for provenance,
+artifact hashes and the controlled laboratory rollout. Durable pool admission,
+proof APIs, large-history index resources and power-loss durability remain open.
+
+The Pi's old/new read-only checkpoint output matched at height 8,475. Its verified
+replacement preserved identity/configuration hashes, reported storage ready and
+synced with one peer, and advanced to 8,495; an independent check observed 8,496.
+Both new lookup routes passed read-only smoke checks. The consistent private
+backup and rollback image remain retained; no live faults or data rollback occurred.
+
 ## Remaining work
 
 Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource

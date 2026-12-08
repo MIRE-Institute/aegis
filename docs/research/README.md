@@ -28,6 +28,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
 - [Uncertain commit and retry validation](UNCERTAIN_COMMIT_RETRY_VALIDATION.md):
   chain quarantine, HTTP readiness, original signed-byte retries and refetch of
   complete but uncommitted blocks after restart.
+- [Canonical receipt validation](CANONICAL_RECEIPT_VALIDATION.md): checkpoint-scoped
+  exact signed-transaction inclusion, nonce conflicts, bounded side observations,
+  reorganization/restart behavior and unavailable-storage gates.
 
 ## Provenance after historical sanitization
 

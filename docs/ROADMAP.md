@@ -10,8 +10,8 @@ Automatic administrative-partition reconnection, explicit isolated sync status,
 structured violation reasons, a 2,000-block synchronization regression and
 header-request deadlines are implemented. Per-session request and outbound-byte
 pacing is specified in [ADR 0014](adr/0014-peer-serving-budgets.md).
-The complete 94-test release suite passes on Windows x86-64 and Linux ARM64 at
-`f5f8018`; the latter was run on a laboratory Pi. Physical network tests must
+The complete 98-test release suite passes on Windows x86-64 and Linux ARM64 at
+`babcef1`; the latter was run on a laboratory Pi. Physical network tests must
 verify the resulting build without requiring a manual recovery restart.
 
 ## Handshake admission (AEG-NET-001)
@@ -68,11 +68,19 @@ Original signed-byte retries are checked across restart; complete uncommitted
 blocks are explicitly refetched and re-executed rather than skipped as known.
 See [ADR 0018](adr/0018-uncertain-chain-commits.md) and the
 [retry validation report](research/UNCERTAIN_COMMIT_RETRY_VALIDATION.md).
-Complete suites now pass 94 tests on each platform.
+That milestone passed 94 tests on each platform.
 
-Next, add canonical transaction receipt/conflict lookup across reorgs, then review
-durable pool admission. Expand read/metadata fault coverage and keep platform
-guarantees explicit before authorized disposable device-level power-loss experiments.
+Canonical receipt and subject/nonce lookup now distinguish exact signed bytes,
+alternate witnesses of the same intent and different competing intents. Derived
+indexes switch only after successful persistence and rebuild from the selected
+checkpoint. Responses carry their checkpoint, bounded side observations and
+explicitly unestablished finality. See [ADR 0019](adr/0019-canonical-transaction-receipts.md)
+and the [receipt validation report](research/CANONICAL_RECEIPT_VALIDATION.md).
+Complete suites pass 98 tests on each platform.
+
+Next, review durable pool admission and error acknowledgement. Expand read/metadata
+fault coverage and keep platform guarantees explicit before authorized disposable
+device-level power-loss experiments.
 Process termination tests do not prove power-loss durability. Multi-hour and
 near-capacity loads, WAN behavior, fairness under churn and maximum sustainable
 signing remain open.
