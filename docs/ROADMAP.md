@@ -14,16 +14,17 @@ Windows release regressions provide local evidence. Linux validation was reporte
 as running by the operator; its result has not yet been recorded here. Physical
 network tests must verify the resulting build without requiring a manual restart.
 
-## Next: handshake admission fairness (AEG-NET-001)
+## Handshake admission (AEG-NET-001)
 
-Silent connections can occupy the global pending-handshake pool. Count pending
-connections per source, preserve bounded total resources, and test honest
-admission/reconnection during bounded loopback load. Cover reservation release
-after success, TLS rejection, timeout and cancellation. Preserve established peers
-and test both IPv4 and IPv6 source handling. Evaluate aggregate and reconnect
-budgets as well as the per-session serving limits.
+Pending reservations now have per-source limits, bounded total capacity,
+reserved outbound capacity and a deadline covering TLS and Hello. Guards release
+after authentication or on failure/cancellation. Bounded loopback tests exercise
+honest admission and reconnection during single-source silent load; unit tests
+cover IPv4, native IPv6 and IPv4-mapped IPv6 accounting. See
+[ADR 0015](adr/0015-handshake-admission.md). Distributed source exhaustion,
+shared-NAT fairness, IPv6 prefix policy and reconnect-rate limits remain open.
 
-## Authorization assurance
+## Next: authorization assurance
 
 Extend the isolated compromise matrix to recovery-policy rotation, cancellation
 and replacement-key proofs. Use correctly sized invalid signatures from each

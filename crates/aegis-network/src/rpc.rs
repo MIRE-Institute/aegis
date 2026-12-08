@@ -29,6 +29,9 @@ struct StatusBody {
     invalid_txs: u64,
     invalid_blocks: u64,
     rejected_hellos: u64,
+    pending_handshakes: usize,
+    handshake_rejections_source: u64,
+    handshake_rejections_capacity: u64,
     peer_disconnects: u64,
     timeouts: u64,
     tls_errors: u64,
@@ -131,7 +134,16 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
          # HELP aegis_peer_disconnects Clean closes and resets.\n\
          # TYPE aegis_peer_disconnects counter\n\
          aegis_peer_disconnects {disconnects}\n\
-         # HELP aegis_timeouts Handshake, write, and block-request timeouts.\n\
+         # HELP aegis_pending_handshakes Unauthenticated inbound and outbound reservations.\n\
+         # TYPE aegis_pending_handshakes gauge\n\
+         aegis_pending_handshakes {pending_handshakes}\n\
+         # HELP aegis_handshake_rejections_source Pending reservations refused by source limit.\n\
+         # TYPE aegis_handshake_rejections_source counter\n\
+         aegis_handshake_rejections_source {handshake_source}\n\
+         # HELP aegis_handshake_rejections_capacity Pending reservations refused by capacity limit.\n\
+         # TYPE aegis_handshake_rejections_capacity counter\n\
+         aegis_handshake_rejections_capacity {handshake_capacity}\n\
+         # HELP aegis_timeouts Handshake, write, and sync-request timeouts.\n\
          # TYPE aegis_timeouts counter\n\
          aegis_timeouts {timeouts}\n\
          # HELP aegis_tls_errors TLS handshake or record failures.\n\
@@ -171,6 +183,9 @@ async fn metrics(State(hub): State<Arc<Hub>>) -> Result<String, StatusCode> {
         peers = view.peers,
         txs = view.mempool_txs,
         disconnects = view.peer_disconnects,
+        pending_handshakes = view.pending_handshakes,
+        handshake_source = view.handshake_rejections_source,
+        handshake_capacity = view.handshake_rejections_capacity,
         timeouts = view.timeouts,
         tls = view.tls_errors,
         malformed = view.malformed_frames,
@@ -204,6 +219,9 @@ async fn status(State(hub): State<Arc<Hub>>) -> Result<Json<StatusBody>, StatusC
         invalid_txs: view.invalid_txs,
         invalid_blocks: view.invalid_blocks,
         rejected_hellos: view.rejected_hellos,
+        pending_handshakes: view.pending_handshakes,
+        handshake_rejections_source: view.handshake_rejections_source,
+        handshake_rejections_capacity: view.handshake_rejections_capacity,
         peer_disconnects: view.peer_disconnects,
         timeouts: view.timeouts,
         tls_errors: view.tls_errors,

@@ -20,8 +20,9 @@ use aegis_storage::GENESIS_FILE;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at};
 
+use crate::admission::{canonical_ip, Admission, Reservation};
 use crate::budget::ServingBudget;
 use crate::frame::{
     classify_read, read_frame, write_frame, SessionFault, ViolationReason, MAX_FRAME,
@@ -40,7 +41,6 @@ const MAX_INBOUND: usize = 16;
 /// One address may hold at most half of the inbound table. Localhost devnet
 /// peers share an address, so the cap stays above a five-node mesh.
 const MAX_PER_IP: usize = 8;
-const MAX_HANDSHAKES: usize = 32;
 const MAX_HEADER_ROUNDS: u32 = 4096;
 const MAX_QUEUED_BLOCKS: usize = 256;
 const BAN_SCORE: i32 = -40;
@@ -120,6 +120,9 @@ pub struct Status {
     pub invalid_txs: u64,
     pub invalid_blocks: u64,
     pub rejected_hellos: u64,
+    pub pending_handshakes: usize,
+    pub handshake_rejections_source: u64,
+    pub handshake_rejections_capacity: u64,
     /// Clean closes and resets. Not a timeout and not a TLS failure.
     pub peer_disconnects: u64,
     /// Handshake, write, and block-request timers.
@@ -226,7 +229,7 @@ pub struct Hub {
     limiter: Mutex<Limiter>,
     shutdown: watch::Receiver<bool>,
     dial_notify: Notify,
-    handshakes: AtomicUsize,
+    admission: Admission,
 }
 
 struct Fetch {
@@ -354,7 +357,7 @@ pub async fn run(cfg: NetConfig) -> Result<(), NetError> {
         limiter: Mutex::new(Limiter::new()),
         shutdown,
         dial_notify: Notify::new(),
-        handshakes: AtomicUsize::new(0),
+        admission: Admission::default(),
     });
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     let listen_addr = listener.local_addr()?;
@@ -481,6 +484,7 @@ impl Hub {
         };
         let peer_violations = violation_total(&stats);
         let protocol_violations = stats.malformed_frames.saturating_add(peer_violations);
+        let admission = self.admission.snapshot();
         Status {
             height: chain.height(),
             tip: chain.tip_id().to_string(),
@@ -493,6 +497,9 @@ impl Hub {
             invalid_txs: stats.invalid_txs,
             invalid_blocks: stats.invalid_blocks,
             rejected_hellos: stats.rejected_hellos,
+            pending_handshakes: admission.pending,
+            handshake_rejections_source: admission.rejected_source,
+            handshake_rejections_capacity: admission.rejected_capacity,
             peer_disconnects: stats.peer_disconnects,
             timeouts: stats.timeouts,
             tls_errors: stats.tls_errors,
@@ -637,9 +644,10 @@ async fn accept_loop(hub: Arc<Hub>, listener: tokio::net::TcpListener) {
                 if !admit_socket(&hub, remote, false).await {
                     continue;
                 }
+                let Some(slot) = hub.admission.reserve(remote.ip(), false) else { continue };
                 let hub = Arc::clone(&hub);
                 tokio::spawn(async move {
-                    if let Err(err) = handshake_server(hub, stream, remote).await {
+                    if let Err(err) = handshake_server(hub, stream, remote, slot).await {
                         tracing::debug!(%err, %remote, "inbound ended");
                     }
                 });
@@ -696,11 +704,17 @@ async fn shutdown_flag(hub: &Hub) {
     let _ = shutdown.wait_for(|flag| *flag).await;
 }
 
+async fn paused_flag(hub: &Hub) {
+    let mut pause = hub.pause_rx.clone();
+    let _ = pause.wait_for(|paused| *paused).await;
+}
+
 async fn admit_socket(hub: &Hub, remote: SocketAddr, outbound: bool) -> bool {
-    if hub.handshakes.load(AtomicOrdering::Relaxed) >= MAX_HANDSHAKES {
-        return false;
-    }
     let peers = hub.peers.lock().await;
+    established_capacity(&peers, remote, outbound)
+}
+
+fn established_capacity(peers: &PeerTable, remote: SocketAddr, outbound: bool) -> bool {
     let inbound = peers
         .connected
         .values()
@@ -714,7 +728,7 @@ async fn admit_socket(hub: &Hub, remote: SocketAddr, outbound: bool) -> bool {
     let same_ip = peers
         .connected
         .values()
-        .filter(|peer| peer.remote.ip() == remote.ip())
+        .filter(|peer| canonical_ip(peer.remote.ip()) == canonical_ip(remote.ip()))
         .count();
     if same_ip >= MAX_PER_IP {
         return false;
@@ -738,9 +752,6 @@ async fn dial_ready(hub: Arc<Hub>) {
         if !allowed {
             continue;
         }
-        if !admit_socket(&hub, SocketAddr::from(([0, 0, 0, 0], seed.port)), true).await {
-            return;
-        }
         let hub = Arc::clone(&hub);
         dial_one(hub, seed).await;
     }
@@ -759,7 +770,17 @@ async fn dial_one(hub: Arc<Hub>, seed: Seed) {
     let Some(remote) = lookup.next() else {
         return;
     };
-    let connect = timeout(Duration::from_secs(10), TcpStream::connect(remote)).await;
+    if !admit_socket(&hub, remote, true).await {
+        return;
+    }
+    let Some(slot) = hub.admission.reserve(remote.ip(), true) else {
+        return;
+    };
+    let connect = tokio::select! {
+        result = timeout_at(slot.deadline(), TcpStream::connect(remote)) => result,
+        _ = shutdown_flag(&hub) => return,
+        _ = paused_flag(&hub) => return,
+    };
     let Ok(Ok(stream)) = connect else {
         return;
     };
@@ -767,7 +788,8 @@ async fn dial_one(hub: Arc<Hub>, seed: Seed) {
     let hub_for_task = Arc::clone(&hub);
     let seed_for_task = seed.clone();
     tokio::spawn(async move {
-        if let Err(err) = handshake_client(hub_for_task, stream, remote, seed_for_task).await {
+        if let Err(err) = handshake_client(hub_for_task, stream, remote, seed_for_task, slot).await
+        {
             tracing::debug!(%err, %remote, "outbound ended");
         }
     });
@@ -778,34 +800,35 @@ async fn handshake_client(
     stream: TcpStream,
     remote: SocketAddr,
     seed: Seed,
+    slot: Reservation,
 ) -> Result<(), NetError> {
-    let slot_hub = Arc::clone(&hub);
-    let _slot = HandshakeSlot::enter(&slot_hub)?;
     let config = tls::client_config(&hub.identity, seed.cert_der.clone(), hub.provider.clone())?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = rustls::pki_types::ServerName::try_from("aegis-devnet-peer")
         .map_err(|_| NetError::Msg("server name"))?;
-    let tls = timeout(Duration::from_secs(10), connector.connect(name, stream))
-        .await
-        .map_err(|_| {
-            note_fault(&hub, SessionFault::Timeout);
-            NetError::Msg("handshake timeout")
-        })?
-        .map_err(|err| {
-            note_fault(&hub, handshake_fault(&err));
-            NetError::Tls(err.to_string())
-        })?;
+    let tls = tokio::select! {
+        result = timeout_at(slot.deadline(), connector.connect(name, stream)) => result,
+        _ = shutdown_flag(&hub) => return Ok(()),
+        _ = paused_flag(&hub) => return Ok(()),
+    }
+    .map_err(|_| {
+        note_fault(&hub, SessionFault::Timeout);
+        NetError::Msg("handshake timeout")
+    })?
+    .map_err(|err| {
+        note_fault(&hub, handshake_fault(&err));
+        NetError::Tls(err.to_string())
+    })?;
     let binding = channel_binding(tls.get_ref().1, hub.identity.cert_der())?;
-    session(hub, tls, remote, true, Some(seed), binding).await
+    session(hub, tls, remote, true, Some(seed), binding, slot).await
 }
 
 async fn handshake_server(
     hub: Arc<Hub>,
     stream: TcpStream,
     remote: SocketAddr,
+    slot: Reservation,
 ) -> Result<(), NetError> {
-    let slot_hub = Arc::clone(&hub);
-    let _slot = HandshakeSlot::enter(&slot_hub)?;
     let _ = stream.set_nodelay(true);
     let pins: Vec<Vec<u8>> = hub
         .seeds
@@ -816,18 +839,21 @@ async fn handshake_server(
         .collect();
     let config = tls::server_config(&hub.identity, pins, hub.provider.clone())?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let tls = timeout(Duration::from_secs(10), acceptor.accept(stream))
-        .await
-        .map_err(|_| {
-            note_fault(&hub, SessionFault::Timeout);
-            NetError::Msg("handshake timeout")
-        })?
-        .map_err(|err| {
-            note_fault(&hub, handshake_fault(&err));
-            NetError::Tls(err.to_string())
-        })?;
+    let tls = tokio::select! {
+        result = timeout_at(slot.deadline(), acceptor.accept(stream)) => result,
+        _ = shutdown_flag(&hub) => return Ok(()),
+        _ = paused_flag(&hub) => return Ok(()),
+    }
+    .map_err(|_| {
+        note_fault(&hub, SessionFault::Timeout);
+        NetError::Msg("handshake timeout")
+    })?
+    .map_err(|err| {
+        note_fault(&hub, handshake_fault(&err));
+        NetError::Tls(err.to_string())
+    })?;
     let binding = channel_binding(tls.get_ref().1, hub.identity.cert_der())?;
-    session(hub, tls, remote, false, None, binding).await
+    session(hub, tls, remote, false, None, binding, slot).await
 }
 
 trait TlsSession {
@@ -886,6 +912,7 @@ async fn session<S>(
     outbound: bool,
     expected: Option<Seed>,
     binding: ChannelBinding,
+    slot: Reservation,
 ) -> Result<(), NetError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -893,11 +920,24 @@ where
     if *hub.pause_rx.borrow() || *hub.shutdown.borrow() {
         return Ok(());
     }
-    let hello = hello_with_binding(&hub, &binding.exporter_ours).await?;
-    write_message(&mut stream, &hello, None).await?;
-    let frame = match read_frame(&mut stream).await {
+    let exchange = async {
+        let hello = hello_with_binding(&hub, &binding.exporter_ours).await?;
+        exchange_hello(&mut stream, &hello).await
+    };
+    let result = match tokio::select! {
+        result = timeout_at(slot.deadline(), exchange) => result,
+        _ = shutdown_flag(&hub) => return Ok(()),
+        _ = paused_flag(&hub) => return Ok(()),
+    } {
+        Err(_) => {
+            note_fault(&hub, SessionFault::Timeout);
+            return Err(NetError::Msg("hello timeout"));
+        }
+        Ok(result) => result,
+    };
+    let frame = match result {
         Ok(frame) => frame,
-        Err(err) => {
+        Err(NetError::Io(err)) => {
             // A clean close before this socket joins the peer table is the
             // duplicate dial losing the tie, or a peer that left during hello.
             // It is not a failure of a session this process was using.
@@ -907,6 +947,7 @@ where
             }
             return Err(NetError::Msg("peer frame"));
         }
+        Err(err) => return Err(err),
     };
     if frame.len() > MAX_FRAME {
         note_fault(&hub, SessionFault::Malformed);
@@ -916,7 +957,18 @@ where
         reject_hello(&hub).await;
         return Err(NetError::Msg("first message was not hello"));
     };
-    let peer_id = match check_hello(&hub, &their, &binding, expected.as_ref()).await {
+    let authorization = match tokio::select! {
+        result = timeout_at(slot.deadline(), check_hello(&hub, &their, &binding, expected.as_ref())) => result,
+        _ = shutdown_flag(&hub) => return Ok(()),
+        _ = paused_flag(&hub) => return Ok(()),
+    } {
+        Ok(result) => result,
+        Err(_) => {
+            note_fault(&hub, SessionFault::Timeout);
+            return Err(NetError::Msg("hello authorization timeout"));
+        }
+    };
+    let peer_id = match authorization {
         Ok(id) => id,
         Err(err) => {
             reject_hello(&hub).await;
@@ -952,6 +1004,13 @@ where
             release_unkept(&mut stream).await;
             return Ok(());
         }
+        // Recheck under the same lock as insertion. Multiple completed
+        // handshakes cannot race past the established-session limits.
+        if !established_capacity(&peers, remote, outbound) {
+            drop(peers);
+            release_unkept(&mut stream).await;
+            return Ok(());
+        }
         peers.connected.insert(
             peer_id,
             PeerLink {
@@ -964,6 +1023,8 @@ where
             },
         );
     }
+    // This is now an authenticated session, not a pending handshake.
+    drop(slot);
     let inserted = peer_id;
     let mut fetch = Fetch {
         rounds: 0,
@@ -1480,6 +1541,14 @@ async fn write_message<W: AsyncWrite + Unpin>(
         .map_err(NetError::Io)
 }
 
+async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    hello: &Message,
+) -> Result<Vec<u8>, NetError> {
+    write_message(stream, hello, None).await?;
+    read_frame(stream).await.map_err(NetError::Io)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1501,27 +1570,6 @@ fn shuffle<T>(items: &mut [T]) {
         }
         let pick = (u64::from_le_bytes(bytes) as usize) % (index + 1);
         items.swap(index, pick);
-    }
-}
-
-struct HandshakeSlot<'a> {
-    hub: &'a Hub,
-}
-
-impl<'a> HandshakeSlot<'a> {
-    fn enter(hub: &'a Hub) -> Result<Self, NetError> {
-        let current = hub.handshakes.fetch_add(1, AtomicOrdering::Relaxed);
-        if current >= MAX_HANDSHAKES {
-            hub.handshakes.fetch_sub(1, AtomicOrdering::Relaxed);
-            return Err(NetError::Msg("handshake limit"));
-        }
-        Ok(Self { hub })
-    }
-}
-
-impl Drop for HandshakeSlot<'_> {
-    fn drop(&mut self) {
-        self.hub.handshakes.fetch_sub(1, AtomicOrdering::Relaxed);
     }
 }
 
@@ -1795,6 +1843,30 @@ pub async fn hello_with_binding(hub: &Hub, exporter: &[u8]) -> Result<Message, N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_hello_uses_remaining_handshake_deadline() {
+        let admission = Admission::default();
+        let slot = admission.reserve("::1".parse().unwrap(), false).unwrap();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let (mut stream, mut remote) = tokio::io::duplex(8192);
+        let peer = tokio::spawn(async move {
+            read_frame(&mut remote).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let start = tokio::time::Instant::now();
+        let result = timeout_at(
+            slot.deadline(),
+            exchange_hello(&mut stream, &Message::Ping(0)),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+        drop(slot);
+        assert_eq!(admission.snapshot().pending, 0);
+        peer.abort();
+        let _ = peer.await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn session_writes_pace_bytes_without_changing_frames() {

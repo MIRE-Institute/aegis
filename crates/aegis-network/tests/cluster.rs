@@ -14,7 +14,7 @@ use aegis_primitives::{AlgorithmId, Amount, Role, DEVNET_NETWORK_ID};
 use aegis_state::{derive_account_id, Account, FeeSchedule, LedgerState, DEVNET_TIMELOCK};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout};
 
@@ -26,6 +26,8 @@ struct Status {
     synced: bool,
     sync_state: String,
     rejected_hellos: u64,
+    pending_handshakes: usize,
+    handshake_rejections_source: u64,
     bad_frames: u64,
     malformed_frames: u64,
     tls_errors: u64,
@@ -253,10 +255,120 @@ async fn handshake_cap_closes_connections_past_the_limit() {
             Ok(Ok(_)) => open += 1,
         }
     }
-    assert!(open <= 32, "handshake cap held {open}");
+    assert!(open <= 8, "source handshake cap held {open}");
     assert!(open >= 1, "listener accepted nobody");
     node.shutdown.send(true).unwrap();
     let _ = timeout(Duration::from_secs(5), node.task).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn honest_peer_connects_and_reconnects_during_single_source_saturation() {
+    let root = std::env::temp_dir().join(format!("aegis-admission-{}", std::process::id()));
+    let first_home = root.join("first");
+    let second_home = root.join("second");
+    let (genesis, state) = structural_genesis([8u8; 32]);
+    aegis_chain::Chain::initialize(&first_home, &genesis, &state).unwrap();
+    bootstrap(&first_home, &second_home).unwrap();
+    let first = start(&first_home).await;
+    let second = start(&second_home).await;
+    // The lower identity is the canonical dialer, so the honest connection
+    // must be inbound at the node receiving the silent connections.
+    let (honest, victim) = if first.bound.peer_id < second.bound.peer_id {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    let mut silent = Vec::new();
+    for _ in 0..40 {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        silent.push(socket.connect(victim.bound.listen).await.unwrap());
+    }
+    wait_status(victim, |s| {
+        s.pending_handshakes == 8 && s.handshake_rejections_source >= 32
+    })
+    .await;
+    pin_both(honest, victim).await;
+    wait_status(victim, |s| s.peers == 1 && s.pending_handshakes == 8).await;
+    wait_status(honest, |s| s.peers == 1 && s.pending_handshakes == 0).await;
+    let metrics = http(victim.bound.rpc, "GET", "/metrics", Some(&victim.token), "").await;
+    assert!(
+        metrics.contains("aegis_pending_handshakes 8\n"),
+        "{metrics}"
+    );
+    http(
+        honest.bound.rpc,
+        "POST",
+        "/admin/pause",
+        Some(&honest.token),
+        "",
+    )
+    .await;
+    wait_status(victim, |s| s.peers == 0 && s.pending_handshakes == 8).await;
+    http(
+        honest.bound.rpc,
+        "POST",
+        "/admin/resume",
+        Some(&honest.token),
+        "",
+    )
+    .await;
+    wait_status(victim, |s| s.peers == 1 && s.pending_handshakes == 8).await;
+    assert_eq!(status_of(victim).await.peer_violations, 0);
+    drop(silent);
+    wait_status(victim, |s| s.peers == 1 && s.pending_handshakes == 0).await;
+    first.shutdown.send(true).unwrap();
+    second.shutdown.send(true).unwrap();
+    timeout(Duration::from_secs(5), first.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), second.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pending_slots_release_after_timeout_tls_error_and_pause() {
+    let root = std::env::temp_dir().join(format!("aegis-reservation-{}", std::process::id()));
+    let home = root.join("node");
+    let (genesis, state) = structural_genesis([6u8; 32]);
+    aegis_chain::Chain::initialize(&home, &genesis, &state).unwrap();
+    let node = start(&home).await;
+    let silent = TcpStream::connect(node.bound.listen).await.unwrap();
+    wait_status(&node, |s| s.pending_handshakes == 1).await;
+    wait_status(&node, |s| s.pending_handshakes == 0 && s.timeouts >= 1).await;
+    drop(silent);
+    let mut malformed = TcpStream::connect(node.bound.listen).await.unwrap();
+    malformed
+        .write_all(b"not a TLS client hello")
+        .await
+        .unwrap();
+    drop(malformed);
+    wait_status(&node, |s| s.pending_handshakes == 0 && s.tls_errors >= 1).await;
+    let silent = TcpStream::connect(node.bound.listen).await.unwrap();
+    wait_status(&node, |s| s.pending_handshakes == 1).await;
+    http(
+        node.bound.rpc,
+        "POST",
+        "/admin/pause",
+        Some(&node.token),
+        "",
+    )
+    .await;
+    wait_status(&node, |s| s.pending_handshakes == 0).await;
+    drop(silent);
+    node.shutdown.send(true).unwrap();
+    timeout(Duration::from_secs(5), node.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 
