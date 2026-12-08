@@ -14,6 +14,8 @@ Raw logs, operator details, node homes and credentials belong under the ignored
   results and unresolved work.
 - [Handshake admission validation](HANDSHAKE_ADMISSION_VALIDATION.md): bounded
   silent-source load, honest reconnect and reservation lifetime regressions.
+- [Recovery fault-matrix validation](RECOVERY_FAULT_MATRIX_VALIDATION.md): targeted
+  recovery authorization and replacement-key proof checks under family compromise.
 
 ## Provenance after historical sanitization
 

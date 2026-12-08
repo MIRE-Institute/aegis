@@ -102,10 +102,27 @@ See the [public report](research/HANDSHAKE_ADMISSION_VALIDATION.md) and
 This is a mitigation of the reproduced single-source failure, not general
 denial-of-service resistance. No live infrastructure was changed.
 
+## Targeted recovery fault matrix: 2026-12-07
+
+Implementation `2bd26e4`, based on `1295f25`, passed the complete Windows release
+workspace suite: **83 tests passed, zero failed, zero ignored**. Formatting,
+shared-fixture formatting and strict Clippy passed. The new tests individually
+target every required witness in recovery-policy rotation, spend-policy
+replacement, cancellation and finalization: 16 isolated single-family
+rejections, 16 dual-family positive controls on the exact rejected bytes, and
+16 ordinary-library rejections with all other witnesses valid. All-valid
+transactions succeed, and rejected operations preserve the complete encoded
+state and its commitment.
+
+See the [public report](research/RECOVERY_FAULT_MATRIX_VALIDATION.md) for the
+model, production-path checks and limitations. Production rules are unchanged.
+CI now uses the complete locked release suite to accommodate real SLH-DSA
+signing; no tests were filtered or ignored. No Linux result is asserted here.
+
 ## Remaining work
 
-Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource budgets, broader recovery
-authorization fault coverage, Linux and physical-network revalidation, sustained
+Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource
+budgets, broader adversarial inputs and state-machine fuzzing, Linux and physical-network revalidation, sustained
 signed workloads and power-loss durability remain open. The active protocol uses
 two required signature families with no single-family fallback. Family
 independence remains an assumption. Timer-paced maximum-target mining does not
