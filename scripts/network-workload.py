@@ -309,6 +309,7 @@ def run(args, root):
                 "node_sha256": sha256(executable), "fixture_sha256": sha256(fixture_bin),
                 "transfers": args.transfers, "paced_interval_seconds": args.interval_seconds,
                 "resource_sampling_interval_seconds": 2}
+    metadata["driver_sha256"] = sha256(Path(__file__))
     fixture = root / "fixture"
     telemetry = Telemetry(root)
     nodes = []
@@ -393,6 +394,8 @@ def run(args, root):
         for node in nodes:
             status = wait_status(node, lambda s: s["tip"] == final["tip"])
             require(status["state"] == final["state"], "post-state mismatch")
+            require(status["mempool_txs"] == 0 and status["mempool_bytes"] == 0,
+                    "converged node retained mined transactions")
             require(status["invalid_blocks"] == 0 and status["peer_violations"] == 0, "honest peer rejected traffic")
             sender = json.loads(node.request("GET", "/account/" + inputs["sender"]))
             recipient = json.loads(node.request("GET", "/account/" + inputs["recipient"]))
