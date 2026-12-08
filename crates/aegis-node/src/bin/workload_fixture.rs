@@ -19,6 +19,9 @@ struct Args {
     output: PathBuf,
     #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(4..=128))]
     transfers: u32,
+    /// Independent funded senders. One preserves the original baseline format.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
+    accounts: u32,
 }
 
 struct Pair {
@@ -100,7 +103,7 @@ fn main() {
     );
     fs::create_dir_all(&args.output).unwrap();
     let started = Instant::now();
-    let keys: Vec<_> = (0..4).map(|_| Pair::new()).collect();
+    let keys: Vec<_> = (0..2 * (args.accounts + 1)).map(|_| Pair::new()).collect();
     let spend = keys[0].policy(Role::Spend);
     let recovery = keys[1].policy(Role::Recovery);
     let salt = [0x31; 32];
@@ -139,6 +142,10 @@ fn main() {
         &established.state,
     )
     .unwrap();
+    if args.accounts > 1 {
+        multi_fixture(&args, &keys, established, started);
+        return;
+    }
     let spend = keys[2].policy(Role::Spend);
     let recovery = keys[3].policy(Role::Recovery);
     let salt = [0x32; 32];
@@ -216,4 +223,102 @@ fn main() {
     )
     .unwrap();
     println!("fixture_complete transfers={}", args.transfers);
+}
+
+fn multi_fixture(
+    args: &Args,
+    keys: &[Pair],
+    established: aegis_ledger::Established,
+    started: Instant,
+) {
+    let mut state = established.state;
+    let mut accounts = Vec::new();
+    for index in 0..args.accounts as usize {
+        let spend = keys[2 + 2 * index].policy(Role::Spend);
+        let recovery = keys[3 + 2 * index].policy(Role::Recovery);
+        let salt = [0x40 + index as u8; 32];
+        let id = derive_account_id(&DEVNET_NETWORK_ID, &salt, &spend, &recovery).unwrap();
+        let prepared = prepare(
+            &state,
+            Draft::CreateAccount {
+                funding: established.treasury,
+                salt,
+                endowment: Amount::new(1_000),
+                spend,
+                recovery,
+                expiry_height: 400,
+            },
+        )
+        .unwrap();
+        let (bytes, _) = signed(&prepared, keys);
+        fs::write(args.output.join(format!("create-{index:02}.tx")), &bytes).unwrap();
+        state = apply(&state, &bytes).unwrap().state;
+        accounts.push(id);
+    }
+    let setup_seconds = started.elapsed().as_secs_f64();
+    let mut lattice_ms = Vec::new();
+    let mut hash_ms = Vec::new();
+    let mut apply_ms = Vec::new();
+    let mut transfer_bytes = 0;
+    for round in 0..args.transfers {
+        for (index, id) in accounts.iter().enumerate() {
+            let prepared = prepare(
+                &state,
+                Draft::Transfer {
+                    from: *id,
+                    to: established.treasury,
+                    amount: Amount::new(1),
+                    expiry_height: 400,
+                },
+            )
+            .unwrap();
+            let (bytes, samples) = signed(&prepared, keys);
+            for (algorithm, ms) in samples {
+                if algorithm == AlgorithmId::ML_DSA_65 {
+                    lattice_ms.push(ms);
+                } else {
+                    hash_ms.push(ms);
+                }
+            }
+            fs::write(
+                args.output
+                    .join(format!("transfer-{round:03}-{index:02}.tx")),
+                &bytes,
+            )
+            .unwrap();
+            let time = Instant::now();
+            state = apply(&state, &bytes).unwrap().state;
+            apply_ms.push(time.elapsed().as_secs_f64() * 1000.0);
+            transfer_bytes += bytes.len();
+        }
+        eprintln!(
+            "signed_round={}/{} accounts={}",
+            round + 1,
+            args.transfers,
+            args.accounts
+        );
+    }
+    let expected: Vec<_> = accounts
+        .iter()
+        .map(|id| {
+            json!({"id":id.to_string(),
+        "balance":1_000-args.transfers,"nonce":args.transfers})
+        })
+        .collect();
+    let metadata = json!({"accounts":expected,"transfers_per_account":args.transfers,
+        "treasury":established.treasury.to_string(),
+        "treasury_balance":1_000_000-1_000*args.accounts+args.accounts*args.transfers,
+        "treasury_nonce":args.accounts,"setup_seconds":setup_seconds,
+        "fixture_seconds":started.elapsed().as_secs_f64(),"transfer_bytes":transfer_bytes,
+        "ml_dsa_sign_ms":lattice_ms,"slh_dsa_sign_ms":hash_ms,"ledger_apply_ms":apply_ms,
+        "build_revision":option_env!("AEGIS_BUILD_COMMIT").unwrap_or("unrecorded")});
+    fs::write(
+        args.output.join("fixture.json"),
+        serde_json::to_vec_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "multi_fixture_complete accounts={} rounds={}",
+        args.accounts, args.transfers
+    );
 }

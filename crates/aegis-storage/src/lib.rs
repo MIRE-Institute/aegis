@@ -474,18 +474,26 @@ mod tests {
     }
 
     #[test]
-    fn abrupt_termination_after_a_flushed_payload_keeps_the_previous_commit() {
+    fn abrupt_termination_at_each_boundary_recovers_exact_state_and_tip() {
         // Genuine process death: the child is stopped with TerminateProcess / kill
         // after the payload flush returned. It is not a power cut. The assertion
         // is about the crash image, not about a drive cache.
         if std::env::var("AEGIS_STORE_CRASH").is_ok() {
             crash_child();
         }
+        for phase in ["payload", "backup", "published"] {
+            for _ in 0..3 {
+                kill_at_boundary(phase);
+            }
+        }
+    }
+
+    fn kill_at_boundary(phase: &str) {
         let dir = scratch();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("tests::abrupt_termination_after_a_flushed_payload_keeps_the_previous_commit")
+            .arg("tests::abrupt_termination_at_each_boundary_recovers_exact_state_and_tip")
             .arg("--exact")
-            .env("AEGIS_STORE_CRASH", "payload")
+            .env("AEGIS_STORE_CRASH", phase)
             .env("AEGIS_STORE_DIR", &dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -501,16 +509,59 @@ mod tests {
             }
             if SystemTime::now() > deadline {
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("child did not reach the crash point");
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         child.kill().unwrap();
         let _ = child.wait();
-        let (_store, _genesis, loaded, _) = Store::open(&dir).unwrap();
-        assert_eq!(loaded.height(), 0);
-        assert!(dir.join(TMP_FILE).exists());
+        let (_store, genesis, loaded, tip) = Store::open(&dir).unwrap();
+        let mut expected = fixture();
+        let expected_tip = if phase == "payload" {
+            Tip::genesis()
+        } else {
+            expected.advance_for_block().unwrap();
+            crash_tip()
+        };
+        assert_eq!(
+            loaded.encode().unwrap(),
+            expected.encode().unwrap(),
+            "{phase}"
+        );
+        assert_eq!(tip, expected_tip, "{phase}");
+        assert_eq!(genesis, b"genesis-bytes");
+        assert_eq!(dir.join(TMP_FILE).exists(), phase != "published");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn crash_tip() -> Tip {
+        Tip {
+            work: [7; 64],
+            ids: vec![HashPair::from_bytes([8; 96])],
+        }
+    }
+
+    #[test]
+    fn failed_payload_and_backup_writes_preserve_the_committed_state() {
+        for blocked in [TMP_FILE, BAK_FILE] {
+            let dir = scratch();
+            let state = fixture();
+            let store = Store::create(&dir, b"genesis-bytes", &state).unwrap();
+            let primary = fs::read(dir.join(STATE_FILE)).unwrap();
+            fs::create_dir(dir.join(blocked)).unwrap();
+            let mut later = state.clone();
+            later.advance_for_block().unwrap();
+            assert!(matches!(
+                store.commit_tip(&later, &crash_tip()),
+                Err(StoreError::Io(_))
+            ));
+            assert_eq!(fs::read(dir.join(STATE_FILE)).unwrap(), primary);
+            let (_, _, loaded, tip) = Store::open(&dir).unwrap();
+            assert_eq!(loaded.encode().unwrap(), state.encode().unwrap());
+            assert_eq!(tip, Tip::genesis());
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     fn crash_child() -> ! {
@@ -520,9 +571,13 @@ mod tests {
         let store = Store::create(&dir, b"genesis-bytes", &state).unwrap();
         let mut later = state;
         later.advance_for_block().unwrap();
-        store
-            .commit_through(&later, &Tip::genesis(), CommitPhase::AfterPayloadSync)
-            .unwrap();
+        let phase = match std::env::var("AEGIS_STORE_CRASH").unwrap().as_str() {
+            "payload" => CommitPhase::AfterPayloadSync,
+            "backup" => CommitPhase::AfterBackupRename,
+            "published" => CommitPhase::Published,
+            _ => panic!("unknown crash boundary"),
+        };
+        store.commit_through(&later, &crash_tip(), phase).unwrap();
         fs::write(dir.join("ready"), b"1").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(60));
         std::process::exit(2);
