@@ -89,6 +89,46 @@ Its paced rate is configured, not maximum capacity. TLS byte counters exclude
 HTTP and TCP/IP headers; disk growth is logical file size, not device writes.
 See the public research reports for sample counts and platform-specific limits.
 
+For the longer four-account run, use the same normal release binaries and a new
+private output directory:
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_network_*.py'
+python3 scripts/network-soak.py \
+  --node-bin target/release/aegis \
+  --fixture-bin target/release/workload-fixture \
+  --revision "$AEGIS_BUILD_COMMIT" \
+  --output private/soak-run
+```
+
+The fixture prepares 96 real transfers from four independent funded senders.
+Signing precedes measurement and can take many minutes. The run queues 16
+transfers per sender (64 total), mines that burst, then submits eight four-sender
+rounds over ten minutes. Sender order rotates, a follower pauses and resumes,
+and a fresh node joins from genesis afterward. Every account's balance and nonce,
+tip/state commitment and empty pools are checked on all three nodes.
+
+The polling guard stops owned processes if any process exceeds 512 MiB observed
+peak RSS, a node exceeds 120 CPU seconds, the fixture exceeds 1,800 CPU seconds,
+the run exceeds one hour, logical output exceeds 128 MiB, forwarded TLS bytes
+exceed 64 MiB, or filesystem free space falls below 1 GiB. Linux also requires
+at least 1 GiB host available memory. Sampling failures and unexpected node exit
+stop the run. These are polled limits, with sampling overhead and response delay,
+not kernel-enforced quotas. Raw output remains private. This deliberately paced
+soak does not fill the global pool or establish maximum sustainable capacity.
+
+Persistence boundary checks use disposable temporary homes:
+
+```sh
+cargo test --release --locked -p aegis-storage
+```
+
+They kill a child three times at each of payload flush, backup rename and final
+publication, then compare complete state encodings and tip metadata after reopen.
+Blocked payload/backup destinations test returned I/O errors and preservation of
+the prior commit. The fixtures isolate storage behavior; they do not cut power,
+inject every possible filesystem failure, or test a device's volatile write cache.
+
 ## Genesis
 
 Genesis is created once, on one machine, from four vaults. That step signs SLH-DSA-SHAKE-192s proofs of possession. It is slow. The allocation is an integer count of valueless units.

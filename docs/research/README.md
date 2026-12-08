@@ -19,6 +19,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
 - [Signed network workload validation](SIGNED_NETWORK_WORKLOAD_VALIDATION.md):
   reproducible dual-family signing, bounded queues, paced mining, resources and
   catch-up measurements, plus controlled laboratory upgrade evidence.
+- [Four-account soak and persistence boundaries](MULTI_ACCOUNT_SOAK_AND_PERSISTENCE.md):
+  a larger signed queue, ten-minute paced workload, resource stops and disposable
+  child-termination/write-failure recovery checks.
 
 ## Provenance after historical sanitization
 

@@ -1,6 +1,6 @@
 # Engineering roadmap
 
-Updated 2026-12-07. Aegis is a production-intent, pre-alpha ledger and private
+Updated 2026-12-08. Aegis is a production-intent, pre-alpha ledger and private
 testnet. Milestones require recorded evidence, not a launch date or block height.
 See [validation evidence](VALIDATION_SUMMARY.md) and [public research](research/README.md).
 
@@ -10,8 +10,8 @@ Automatic administrative-partition reconnection, explicit isolated sync status,
 structured violation reasons, a 2,000-block synchronization regression and
 header-request deadlines are implemented. Per-session request and outbound-byte
 pacing is specified in [ADR 0014](adr/0014-peer-serving-budgets.md).
-The complete 85-test release suite passes on Windows x86-64 and Linux ARM64 at
-`70e4c4f`; the latter was run on a laboratory Pi. Physical network tests must
+The complete 86-test release suite passes on Windows x86-64 and Linux ARM64 at
+`1b7f834`; the latter was run on a laboratory Pi. Physical network tests must
 verify the resulting build without requiring a manual recovery restart.
 
 ## Handshake admission (AEG-NET-001)
@@ -47,12 +47,19 @@ repairs missed announcements after chain catch-up; see
 [measurement report](research/SIGNED_NETWORK_WORKLOAD_VALIDATION.md) records
 platform evidence and the limits of this small baseline.
 
-Next, extend to a longer multi-account soak with explicit resource stop conditions
-and aggregate pool/bandwidth pressure. Then evaluate storage abstractions and
-authorized disposable crash/power-loss experiments. Keep the platform flush and
-rename guarantees explicit; process termination tests do not prove power-loss
-durability. WAN behavior, fairness under churn and maximum sustainable signing
-remain unmeasured by the bounded baseline.
+The [four-account soak](research/MULTI_ACCOUNT_SOAK_AND_PERSISTENCE.md) extends
+this to 96 real transfers, a 64-transaction aggregate queue, ten minutes of paced
+traffic, partition/rejoin, fresh-node catch-up and polled resource stop budgets.
+Storage tests now kill children three times at each commit boundary and check
+complete recovered state/tip metadata; blocked destinations exercise returned
+I/O failures. Full release suites pass 86 tests on Windows and Linux ARM64.
+
+Next, introduce a narrow filesystem fault-injection boundary for deterministic
+write, flush and rename failures and retry ordering. Keep platform guarantees
+explicit, then evaluate authorized disposable device-level power-loss experiments.
+Process termination tests do not prove power-loss durability. Multi-hour and
+near-capacity loads, WAN behavior, fairness under churn and maximum sustainable
+signing remain open.
 
 ## Public research and operations
 

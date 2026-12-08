@@ -1,6 +1,6 @@
 # Validation summary
 
-This is a sanitized summary of development evidence recorded December 6–7,
+This is a sanitized summary of development evidence recorded December 6–8,
 2026. Private laboratory reports are retained locally under the ignored
 `research/` directory. Public summaries omit machine names, internal addresses,
 operator usernames, local deployment paths and credential values.
@@ -144,11 +144,31 @@ identical old/new read-only checkpoint, unchanged identity/configuration hashes,
 peer reconnection and observed progress beyond the stopped checkpoint. Its
 previous image and private backups remain available for rollback.
 
+## Four-account soak and persistence boundaries: started 2026-12-07
+
+Implementation `1b7f834f91d6440abf078ce9fafe5476b9c784ea` passed the complete
+locked release suite on Windows x86-64 and Linux ARM64: **86 Rust tests each,
+zero failed, ignored or filtered**. Both platforms passed all four Python checks;
+Windows formatting, shared-fixture formatting and strict all-target Clippy passed.
+The storage matrix includes nine abrupt child terminations (three per commit
+boundary) and two blocked payload/backup destinations per full-suite run. Exact
+recovered state encodings and tip metadata are checked. Production storage code
+is unchanged; these cases do not simulate physical power loss or every I/O fault.
+
+The [public report](research/MULTI_ACCOUNT_SOAK_AND_PERSISTENCE.md) records the
+four-account, 96-transfer workload, 64-transaction aggregate queue, ten-minute
+paced window, partition/rejoin and genesis-only catch-up, with explicit resource
+stop budgets and scope limitations. The Pi's live miner continues on the prior
+verified production build; separate binaries/homes perform ARM64 validation.
+Both platforms completed all 96 transfers and the ten-minute paced phase, with
+matching state/balances/nonces and empty final pools, zero observed invalid blocks
+or peer violations, and no resource stop or reported sampling error.
+
 ## Remaining work
 
 Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource
 budgets, broader adversarial inputs and state-machine fuzzing, additional physical-network
-revalidation, longer multi-account signed workloads and power-loss durability
+revalidation, multi-hour/near-capacity multi-account workloads and power-loss durability
 remain open. The active protocol uses
 two required signature families with no single-family fallback. Family
 independence remains an assumption. Timer-paced maximum-target mining does not
