@@ -20,9 +20,11 @@ use tokio::time::{sleep, timeout};
 
 #[derive(Debug, Deserialize)]
 struct Status {
+    state: String,
     height: u64,
     tip: String,
     peers: usize,
+    mempool_txs: usize,
     synced: bool,
     sync_state: String,
     rejected_hellos: u64,
@@ -259,6 +261,190 @@ async fn handshake_cap_closes_connections_past_the_limit() {
     assert!(open >= 1, "listener accepted nobody");
     node.shutdown.send(true).unwrap();
     let _ = timeout(Duration::from_secs(5), node.task).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn late_peer_learns_retained_pool_after_chain_catchup() {
+    use aegis_ledger::{apply, prepare, seal, signing_message, Draft, Witness};
+    let root = std::env::temp_dir().join(format!("aegis-inventory-{}", std::process::id()));
+    let source_home = root.join("source");
+    let follower_home = root.join("follower");
+    let lattice = aegis_crypto::MlDsaKey::generate().unwrap();
+    let hash = aegis_crypto::SlhKey::generate().unwrap();
+    let recovery_lattice = aegis_crypto::MlDsaKey::generate().unwrap();
+    let recovery_hash = aegis_crypto::SlhKey::generate().unwrap();
+    let spend = Policy::seal(
+        Role::Spend,
+        vec![
+            (AlgorithmId::ML_DSA_65, lattice.public_key().to_vec()),
+            (AlgorithmId::SLH_DSA_SHAKE_192S, hash.public_key().to_vec()),
+        ],
+    )
+    .unwrap();
+    let recovery = Policy::seal(
+        Role::Recovery,
+        vec![
+            (
+                AlgorithmId::ML_DSA_65,
+                recovery_lattice.public_key().to_vec(),
+            ),
+            (
+                AlgorithmId::SLH_DSA_SHAKE_192S,
+                recovery_hash.public_key().to_vec(),
+            ),
+        ],
+    )
+    .unwrap();
+    let salt = [0x65; 32];
+    let spec = GenesisSpec {
+        network_id: DEVNET_NETWORK_ID,
+        timelock: DEVNET_TIMELOCK,
+        fees: FeeSchedule::ZERO,
+        allocation: Amount::new(1000),
+        salt,
+        spend: spend.clone(),
+        recovery: recovery.clone(),
+        pops: Vec::new(),
+        consensus: ConsensusParams::devnet(),
+    };
+    let (genesis, commitment) = serialize_genesis(&spec).unwrap();
+    let sender = derive_account_id(&DEVNET_NETWORK_ID, &salt, &spend, &recovery).unwrap();
+    let recipient = derive_account_id(&DEVNET_NETWORK_ID, &[0x66; 32], &spend, &recovery).unwrap();
+    // Structural trusted-genesis fixture; subsequent transactions use real
+    // signatures and the ordinary admission/ingest path without a bypass.
+    let state = LedgerState::from_accounts(
+        DEVNET_NETWORK_ID,
+        DEVNET_TIMELOCK,
+        FeeSchedule::ZERO,
+        sender,
+        commitment,
+        vec![
+            Account::genesis(sender, Amount::new(1000), spend.clone(), recovery.clone()).unwrap(),
+            Account::genesis(recipient, Amount::ZERO, spend, recovery).unwrap(),
+        ],
+    )
+    .unwrap();
+    let signed = |state: &LedgerState| {
+        let prepared = prepare(
+            state,
+            Draft::Transfer {
+                from: sender,
+                to: recipient,
+                amount: Amount::new(1),
+                expiry_height: 400,
+            },
+        )
+        .unwrap();
+        let witnesses = prepared
+            .required
+            .iter()
+            .map(|r| {
+                let message = signing_message(r.role, &prepared.intent_bytes);
+                Witness {
+                    role: r.role,
+                    key_id: r.key_id,
+                    algorithm: r.algorithm,
+                    signature: if r.algorithm == AlgorithmId::ML_DSA_65 {
+                        lattice.sign(&message).unwrap()
+                    } else {
+                        hash.sign(&message).unwrap()
+                    },
+                }
+            })
+            .collect();
+        seal(&prepared.intent, witnesses).unwrap()
+    };
+    aegis_chain::Chain::initialize(&source_home, &genesis, &state).unwrap();
+    bootstrap(&source_home, &follower_home).unwrap();
+    let pending = {
+        let mut chain = aegis_chain::Chain::open(&source_home).unwrap();
+        chain.mine(vec![signed(&state)], sender).unwrap();
+        let pending = signed(chain.state());
+        assert_eq!(
+            apply(chain.state(), &pending)
+                .unwrap()
+                .state
+                .account(recipient)
+                .unwrap()
+                .balance(),
+            Amount::new(2)
+        );
+        pending
+    };
+    let source = start(&source_home).await;
+    // The binary transaction is posted directly because the HTTP helper below
+    // is intentionally text-only for admin requests.
+    let mut socket = TcpStream::connect(source.bound.rpc).await.unwrap();
+    let header = format!(
+        "POST /tx HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        pending.len()
+    );
+    socket.write_all(header.as_bytes()).await.unwrap();
+    socket.write_all(&pending).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), socket.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&response).contains("accepted "));
+    let follower = start(&follower_home).await;
+    assert_eq!(status_of(&follower).await.height, 0);
+    pin_both(&source, &follower).await;
+    wait_status(&follower, |s| {
+        s.height == 1 && s.mempool_txs == 1 && s.synced
+    })
+    .await;
+    assert_eq!(status_of(&follower).await.peer_violations, 0);
+    assert!(http(
+        source.bound.rpc,
+        "POST",
+        "/admin/mine",
+        Some(&source.token),
+        ""
+    )
+    .await
+    .starts_with("mined "));
+    wait_status(&follower, |s| s.height == 2 && s.mempool_txs == 0).await;
+    assert_eq!(
+        status_of(&source).await.state,
+        status_of(&follower).await.state
+    );
+    for node in [&source, &follower] {
+        let body = http(
+            node.bound.rpc,
+            "GET",
+            &format!("/account/{recipient}"),
+            None,
+            "",
+        )
+        .await;
+        let account: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(account["balance_atomic"], "2");
+        let body = http(
+            node.bound.rpc,
+            "GET",
+            &format!("/account/{sender}"),
+            None,
+            "",
+        )
+        .await;
+        let account: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(account["balance_atomic"], "998");
+        assert_eq!(account["nonce"], 2);
+    }
+    source.shutdown.send(true).unwrap();
+    follower.shutdown.send(true).unwrap();
+    timeout(Duration::from_secs(5), source.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), follower.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 

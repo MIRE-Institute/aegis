@@ -52,6 +52,25 @@ impl Mempool {
         self.items.get(&id).map(Vec::as_slice)
     }
 
+    /// Bounded rotating inventory, including entries missed on an earlier
+    /// connection or rejected before the receiver caught up to our chain.
+    pub(crate) fn inventory_after(&self, after: Option<HashPair>) -> Vec<HashPair> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut ids: Vec<_> = match after {
+            Some(id) => self
+                .items
+                .range((Excluded(id), Unbounded))
+                .take(8)
+                .map(|(id, _)| *id)
+                .collect(),
+            None => self.items.keys().take(8).copied().collect(),
+        };
+        if ids.is_empty() && after.is_some() {
+            ids.extend(self.items.keys().take(8).copied());
+        }
+        ids
+    }
+
     pub fn admit(&mut self, state: &LedgerState, bytes: &[u8]) -> Result<HashPair, Reject> {
         let tx = decode_transaction(bytes).map_err(|_| Reject::Invalid)?;
         if tx.intent.network_id != state.network_id() {
@@ -220,6 +239,26 @@ pub fn quota_allows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_rotates_without_unbounded_advertisements() {
+        let mut pool = Mempool::default();
+        // Inventory indexing only; these dummy payloads never reach admission.
+        for i in 0..20 {
+            pool.items.insert(HashPair::from_bytes([i; 96]), Vec::new());
+        }
+        let first = pool.inventory_after(None);
+        let second = pool.inventory_after(first.last().copied());
+        let third = pool.inventory_after(second.last().copied());
+        assert_eq!(first.len(), 8);
+        assert_eq!(second.len(), 8);
+        assert_eq!(third.len(), 4);
+        let all: Vec<_> = first.iter().chain(&second).chain(&third).copied().collect();
+        assert_eq!(all, pool.items.keys().copied().collect::<Vec<_>>());
+        assert_eq!(pool.inventory_after(third.last().copied()), first);
+        pool.items.clear();
+        assert!(pool.inventory_after(third.last().copied()).is_empty());
+    }
 
     #[test]
     fn quotas_stop_at_the_published_bounds() {

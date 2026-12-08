@@ -465,7 +465,9 @@ fn spawn_node(home: &Path) -> Node {
             "60000",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(home.join("network.stderr.log")).unwrap(),
+        ))
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -473,9 +475,10 @@ fn spawn_node(home: &Path) -> Node {
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
+            // Keep draining after startup stops receiving banner lines.
+            // Closing this pipe while print_banner is still writing can make
+            // the child exit with BrokenPipe, especially on Windows restart.
+            let _ = tx.send(line);
         }
     });
     let mut peer_id = None;
@@ -596,10 +599,12 @@ fn wait_peers(nodes: &[Node], indexes: &[usize], peers: usize) {
     }
 }
 
+#[track_caller]
 fn wait_until_all(nodes: &[Node], mut pred: impl FnMut(&View) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let mut ready = true;
+        let mut last = Vec::new();
         for node in nodes {
             let body = String::from_utf8_lossy(&request(node.rpc, "GET", "/status", None, b""))
                 .to_string();
@@ -607,12 +612,13 @@ fn wait_until_all(nodes: &[Node], mut pred: impl FnMut(&View) -> bool) {
                 Some(view) if pred(&view) => {}
                 _ => ready = false,
             }
+            last.push(body);
         }
         if ready {
             return;
         }
         if Instant::now() > deadline {
-            panic!("timed out waiting for every node");
+            panic!("timed out waiting for every node: {last:#?}");
         }
         thread::sleep(Duration::from_millis(200));
     }

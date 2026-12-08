@@ -146,9 +146,8 @@ fn spawn_node(home: &Path) -> Node {
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
+            // Keep draining after startup so later banner output retains a reader.
+            let _ = tx.send(line);
         }
     });
     let mut peer_id = None;

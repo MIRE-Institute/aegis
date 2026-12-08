@@ -1060,6 +1060,9 @@ where
     let mut frame_count = 0u32;
     let mut serving = ServingBudget::new();
     let mut ping = tokio::time::interval(Duration::from_secs(20));
+    let mut inventory = tokio::time::interval(Duration::from_secs(5));
+    inventory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut inventory_cursor = None;
     let result = loop {
         if let Some(since) = fetch.waiting {
             if since.elapsed() > Duration::from_secs(15) {
@@ -1149,6 +1152,32 @@ where
                 let ping_message = Message::Ping(ping_nonce());
                 note_request(&mut fetch, &ping_message);
                 let _ = write_message(&mut write, &ping_message, Some(&mut serving)).await;
+            }
+            _ = inventory.tick() => {
+                let peer_tip = hub.peers.lock().await.connected.get(&peer_id).map(|link| link.tip);
+                let (tip, ids) = {
+                    let chain = hub.chain.lock().await;
+                    let id = chain.tip_id();
+                    let ids = if peer_tip == Some(id) {
+                        hub.pool.lock().await.inventory_after(inventory_cursor)
+                    } else { Vec::new() };
+                    (Message::Tip { id, height: chain.height(), work: chain.work_bytes() }, ids)
+                };
+                // A bounded tip refresh acknowledges catch-up without echoing
+                // one tip for every received block. Advertise pool contents only
+                // when the peer is known to share this canonical tip.
+                if let Err(err) = write_message(&mut write, &tip, Some(&mut serving)).await {
+                    note_fault(&hub, write_fault(&err));
+                    break Err(err);
+                }
+                if !ids.is_empty() {
+                    inventory_cursor = ids.last().copied();
+                    let message = Message::TxInv(ids);
+                    if let Err(err) = write_message(&mut write, &message, Some(&mut serving)).await {
+                        note_fault(&hub, write_fault(&err));
+                        break Err(err);
+                    }
+                }
             }
             result = pause.changed() => {
                 if result.is_err() || *pause.borrow() {
