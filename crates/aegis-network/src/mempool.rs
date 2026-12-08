@@ -137,18 +137,7 @@ impl Mempool {
             .copied()
             .unwrap_or(0);
         quota_allows(self.bytes + 4 * self.items.len(), pending, bytes.len())?;
-        let staged = self.staged(state)?;
-        let expected = staged
-            .account(tx.intent.subject)
-            .map_err(|_| Reject::Invalid)?
-            .nonce();
-        if tx.intent.nonce > expected {
-            return Err(Reject::Gap);
-        }
-        if tx.intent.nonce < expected {
-            return Err(Reject::Conflict);
-        }
-        apply(&staged, bytes).map_err(|_| Reject::Invalid)?;
+        self.validate_candidate(state, bytes, tx.intent.subject, tx.intent.nonce)?;
         let identity = aegis_chain::TransactionIdentity {
             transaction_id: id,
             intent_id: commit(domain::INTENT, &tx.intent_bytes).map_err(|_| Reject::Invalid)?,
@@ -291,14 +280,39 @@ impl Mempool {
         }
     }
 
-    fn staged(&self, state: &LedgerState) -> Result<LedgerState, Reject> {
+    fn validate_candidate(
+        &self,
+        state: &LedgerState,
+        bytes: &[u8],
+        subject: HashPair,
+        nonce: u64,
+    ) -> Result<(), Reject> {
         let mut cursor = next_state(state)?;
-        for tx in self.ordered() {
-            if let Ok(outcome) = apply(&cursor, tx) {
-                cursor = outcome.state;
+        let mut ordered: Vec<_> = self
+            .items
+            .values()
+            .map(|tx| (tx.as_slice(), false))
+            .collect();
+        ordered.push((bytes, true));
+        ordered.sort_by_key(|(tx, _)| tx_order(tx));
+        for (tx, candidate) in ordered {
+            if candidate {
+                let expected = cursor
+                    .account(subject)
+                    .map_err(|_| Reject::Invalid)?
+                    .nonce();
+                if nonce > expected {
+                    return Err(Reject::Gap);
+                }
+                if nonce < expected {
+                    return Err(Reject::Conflict);
+                }
             }
+            // Acknowledged queues must replay in the same order used by reload
+            // and mining. Do not silently skip an existing pending dependency.
+            cursor = apply(&cursor, tx).map_err(|_| Reject::Invalid)?.state;
         }
-        Ok(cursor)
+        Ok(())
     }
 
     fn ordered(&self) -> Vec<&Vec<u8>> {
@@ -391,6 +405,19 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(reopened.len(), 2);
+            let mut legacy = aegis_codec::Encoder::new();
+            for tx in f.transactions.iter().rev() {
+                legacy.bytes(tx).unwrap();
+            }
+            std::fs::write(home.join("pool.bin"), legacy.finish()).unwrap();
+            let mut migrated = Mempool::default();
+            migrated.reload(&home, &f.state).unwrap();
+            assert_eq!(migrated.len(), 2);
+            assert!(
+                migrated.pending_nonce(f.sender, 0).is_some()
+                    && migrated.pending_nonce(f.sender, 1).is_some()
+            );
+            migrated.store(&home).unwrap();
             let mut corrupt = std::fs::read(home.join("pool.bin")).unwrap();
             *corrupt.last_mut().unwrap() ^= 1;
             std::fs::write(home.join("pool.bin"), &corrupt).unwrap();

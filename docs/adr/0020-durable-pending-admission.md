@@ -19,6 +19,14 @@ memory, including byte/account counts and identity/nonce indexes. The queue is
 quarantined; the result is **uncertain**, because a publication may already have
 completed before the error. The candidate is not acknowledged or gossiped.
 
+Admission replays the entire candidate queue in the same subject/nonce order
+used by restart and mining, without skipping failed predecessors. A dependency
+that cannot execute in that order is rejected before persistence. For example,
+an unfunded receiver sorting before its pending funder must wait for canonical
+funding before queuing an outgoing transfer. Existing acknowledgements cannot
+be displaced by accepting a candidate that makes the queue unreplayable at the
+same checkpoint. This does not implement a topological dependency scheduler.
+
 The node stops mining and peer activity, reports `storage_ready=false` and
 `sync_state=storage_fault`, and returns 503 for valid storage-dependent requests.
 Status/metrics remain diagnostic. Administrative resume or removing an obstruction

@@ -106,7 +106,7 @@ async fn receipt_json(node: &Running, path: &str) -> serde_json::Value {
 async fn durable_pending_admission_and_post_commit_failure_reconcile_after_restart() {
     let root = std::env::temp_dir().join(format!("aegis-durable-rpc-{}", std::process::id()));
     let home = root.join("node");
-    let f = retry_fixture::fixture();
+    let f = retry_fixture::fixture_with_dependency();
     aegis_chain::Chain::initialize(&home, &f.genesis, &f.state).unwrap();
     let node = start(&home).await;
     assert_eq!(
@@ -115,6 +115,19 @@ async fn durable_pending_admission_and_post_commit_failure_reconcile_after_resta
             .0,
         200
     );
+    assert_eq!(
+        aegis_storage::load_pending(&home).unwrap(),
+        vec![f.transactions[0].clone()]
+    );
+    // Valid after funding, but receiver sorts before sender: accepting this
+    // candidate would make the stored queue unreplayable at the same tip.
+    assert_eq!(
+        raw_rpc(&node, "POST", "/tx", f.dependency.as_ref().unwrap(), false)
+            .await
+            .0,
+        422
+    );
+    assert!(status_of(&node).await.storage_ready);
     assert_eq!(
         aegis_storage::load_pending(&home).unwrap(),
         vec![f.transactions[0].clone()]

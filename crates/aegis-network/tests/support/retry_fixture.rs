@@ -14,17 +14,22 @@ pub struct Fixture {
     pub recipient: HashPair,
     pub transactions: Vec<Vec<u8>>,
     pub variants: Vec<Vec<u8>>,
+    pub dependency: Option<Vec<u8>>,
 }
 
 pub fn fixture() -> Fixture {
-    make_fixture(false)
+    make_fixture(false, false)
 }
 
 pub fn fixture_with_variants() -> Fixture {
-    make_fixture(true)
+    make_fixture(true, false)
 }
 
-fn make_fixture(variants: bool) -> Fixture {
+pub fn fixture_with_dependency() -> Fixture {
+    make_fixture(false, true)
+}
+
+fn make_fixture(variants: bool, dependency: bool) -> Fixture {
     let ml = MlDsaKey::generate().unwrap();
     let slh = SlhKey::generate().unwrap();
     let recovery_ml = MlDsaKey::generate().unwrap();
@@ -48,7 +53,14 @@ fn make_fixture(variants: bool) -> Fixture {
         ],
     )
     .unwrap();
-    let salt = [0x74; 32];
+    let mut salt = [0x74; 32];
+    let mut recipient_salt = [0x75; 32];
+    if dependency
+        && derive_account_id(&DEVNET_NETWORK_ID, &salt, &spend, &recovery).unwrap()
+            < derive_account_id(&DEVNET_NETWORK_ID, &recipient_salt, &spend, &recovery).unwrap()
+    {
+        std::mem::swap(&mut salt, &mut recipient_salt);
+    }
     let (genesis, commitment) = serialize_genesis(&GenesisSpec {
         network_id: DEVNET_NETWORK_ID,
         timelock: DEVNET_TIMELOCK,
@@ -62,7 +74,8 @@ fn make_fixture(variants: bool) -> Fixture {
     })
     .unwrap();
     let sender = derive_account_id(&DEVNET_NETWORK_ID, &salt, &spend, &recovery).unwrap();
-    let recipient = derive_account_id(&DEVNET_NETWORK_ID, &[0x75; 32], &spend, &recovery).unwrap();
+    let recipient =
+        derive_account_id(&DEVNET_NETWORK_ID, &recipient_salt, &spend, &recovery).unwrap();
     // Trusted structural genesis. All later transfer witnesses are real signatures.
     let state = LedgerState::from_accounts(
         DEVNET_NETWORK_ID,
@@ -143,6 +156,40 @@ fn make_fixture(variants: bool) -> Fixture {
         planning = apply(&planning, &tx).unwrap().state;
         transactions.push(tx);
     }
+    let dependency = if dependency {
+        assert!(recipient < sender);
+        let funded = apply(&state, &transactions[0]).unwrap().state;
+        let prepared = prepare(
+            &funded,
+            Draft::Transfer {
+                from: recipient,
+                to: sender,
+                amount: Amount::new(1),
+                expiry_height: 400,
+            },
+        )
+        .unwrap();
+        let witnesses = prepared
+            .required
+            .iter()
+            .map(|r| {
+                let message = signing_message(r.role, &prepared.intent_bytes);
+                Witness {
+                    role: r.role,
+                    key_id: r.key_id,
+                    algorithm: r.algorithm,
+                    signature: if r.algorithm == AlgorithmId::ML_DSA_65 {
+                        ml.sign(&message).unwrap()
+                    } else {
+                        slh.sign(&message).unwrap()
+                    },
+                }
+            })
+            .collect();
+        Some(seal(&prepared.intent, witnesses).unwrap())
+    } else {
+        None
+    };
     Fixture {
         genesis,
         state,
@@ -150,5 +197,6 @@ fn make_fixture(variants: bool) -> Fixture {
         recipient,
         transactions,
         variants: alternatives,
+        dependency,
     }
 }
