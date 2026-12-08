@@ -10,8 +10,8 @@ Automatic administrative-partition reconnection, explicit isolated sync status,
 structured violation reasons, a 2,000-block synchronization regression and
 header-request deadlines are implemented. Per-session request and outbound-byte
 pacing is specified in [ADR 0014](adr/0014-peer-serving-budgets.md).
-The complete 86-test release suite passes on Windows x86-64 and Linux ARM64 at
-`1b7f834`; the latter was run on a laboratory Pi. Physical network tests must
+The complete 90-test release suite passes on Windows x86-64 and Linux ARM64 at
+`52a3a2d`; the latter was run on a laboratory Pi. Physical network tests must
 verify the resulting build without requiring a manual recovery restart.
 
 ## Handshake admission (AEG-NET-001)
@@ -36,7 +36,7 @@ remains private to unit-test builds. Family independence, formal analysis,
 adversarial input diversity and independent review remain open; this finite
 matrix is not a comprehensive proof.
 
-## Signed workload baseline and next persistence work
+## Signed workloads and persistence faults
 
 The [signed workload driver](../scripts/network-workload.py) now separates real
 dual-family signing and ledger application from queued submission, mining,
@@ -52,11 +52,19 @@ this to 96 real transfers, a 64-transaction aggregate queue, ten minutes of pace
 traffic, partition/rejoin, fresh-node catch-up and polled resource stop budgets.
 Storage tests now kill children three times at each commit boundary and check
 complete recovered state/tip metadata; blocked destinations exercise returned
-I/O failures. Full release suites pass 86 tests on Windows and Linux ARM64.
+I/O failures. That milestone passed 86 tests on Windows and Linux ARM64.
 
-Next, introduce a narrow filesystem fault-injection boundary for deterministic
-write, flush and rename failures and retry ordering. Keep platform guarantees
-explicit, then evaluate authorized disposable device-level power-loss experiments.
+The private filesystem boundary now exercises 112 Windows and 144 Linux
+write/flush/rename fault cases, including partial writes and clean retries. It
+reproduced and repaired a retry rollback: recovered temporary state is now
+protected before reuse. Read-only reopen and the storage format are unchanged.
+See [ADR 0017](adr/0017-persistence-fault-boundary.md) and the
+[validation report](research/PERSISTENCE_IO_FAULT_VALIDATION.md). Complete suites
+now pass 90 tests on each platform.
+
+Next, validate chain/node handling of uncertain commit results and transaction
+retry semantics. Expand read/metadata fault coverage and keep platform guarantees
+explicit before authorized disposable device-level power-loss experiments.
 Process termination tests do not prove power-loss durability. Multi-hour and
 near-capacity loads, WAN behavior, fairness under churn and maximum sustainable
 signing remain open.

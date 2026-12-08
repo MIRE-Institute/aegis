@@ -22,6 +22,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
 - [Four-account soak and persistence boundaries](MULTI_ACCOUNT_SOAK_AND_PERSISTENCE.md):
   a larger signed queue, ten-minute paced workload, resource stops and disposable
   child-termination/write-failure recovery checks.
+- [Persistence I/O fault validation](PERSISTENCE_IO_FAULT_VALIDATION.md):
+  deterministic write/flush/rename errors, partial writes and recovery-safe retries,
+  including a reproduced temporary-state rollback and its repair.
 
 ## Provenance after historical sanitization
 

@@ -129,6 +129,23 @@ Blocked payload/backup destinations test returned I/O errors and preservation of
 the prior commit. The fixtures isolate storage behavior; they do not cut power,
 inject every possible filesystem failure, or test a device's volatile write cache.
 
+For deterministic syscall-failure cases, retain the case counts with:
+
+```sh
+cargo test --release --locked -p aegis-storage -- --nocapture
+```
+
+The private test backend injects errors before/after selected operations and
+partial payload writes. Production always uses the real OS backend. Read-only
+reopen still prefers primary, temporary, then backup. Before a later commit reuses
+recovery files, it protects any selected fallback under the primary name through
+separate repair staging. Initialization refuses existing recovery candidates.
+An I/O error can follow publication; these tests verify retries of the same
+encoded state, not automatic transaction resubmission after an uncertain result.
+See [ADR 0017](adr/0017-persistence-fault-boundary.md) and the
+[fault-validation report](research/PERSISTENCE_IO_FAULT_VALIDATION.md) for scope
+and platform-specific counts.
+
 ## Genesis
 
 Genesis is created once, on one machine, from four vaults. That step signs SLH-DSA-SHAKE-192s proofs of possession. It is slow. The allocation is an integer count of valueless units.

@@ -164,6 +164,30 @@ Both platforms completed all 96 transfers and the ten-minute paced phase, with
 matching state/balances/nonces and empty final pools, zero observed invalid blocks
 or peer violations, and no resource stop or reported sampling error.
 
+## Persistence I/O faults and protected retries: 2026-12-08
+
+Implementation `52a3a2d2cfac366c6fb3ae5ba4744aa0759cdc59` passed the complete
+locked release suite on Windows x86-64 and Linux ARM64: **90 Rust tests each,
+zero failed, ignored or filtered**. Both platforms passed four Python checks.
+Windows formatting, shared-fixture formatting and strict all-target Clippy passed.
+
+The private syscall boundary tests 112 injected cases on Windows and 144 on
+Linux, including before/after errors and partial writes. It reproduced a loss of
+recovered temporary state on a failed retry. Commits now protect the selected
+fallback through separate repair staging before reusing recovery files; exact
+state/tip recovery and clean retries pass. Initialization refuses existing recovery
+candidates. Format and consensus rules are unchanged, and `open` remains read-only.
+See [ADR 0017](adr/0017-persistence-fault-boundary.md) and the
+[public report](research/PERSISTENCE_IO_FAULT_VALIDATION.md) for provenance,
+the original failure, platform case counts and model limitations. Chain-level
+uncertain-result and transaction-retry behavior remains a separate validation gate.
+
+The Pi was upgraded to the tested artifact after both suites passed. A consistent
+private backup and rollback image were retained; old/new read-only checkpoint
+status matched, identity/configuration hashes were unchanged, and the restarted
+node reconnected and advanced beyond the stopped checkpoint with zero observed
+invalid blocks or peer violations. No faults were injected into its live home.
+
 ## Remaining work
 
 Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource
