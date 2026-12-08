@@ -76,8 +76,8 @@ def run(args,root):
             home=root/role if home is None else home
             if not home.exists():
                 subprocess.run([str(executable),'--home',str(home),'net','bootstrap','--from',str(fixture/'genesis')],check=True,stdout=subprocess.DEVNULL,timeout=30)
-            node=w.Node(executable,home,role,telemetry,startup_timeout=300)
-            nodes.append(node);all_nodes.append(node);owned.append(node.process)
+            node=w.Node(executable,home,role,telemetry,startup_timeout=300,owned=owned)
+            nodes.append(node);all_nodes.append(node)
             w.require(node.status()['build_revision']==args.revision,'node revision mismatch')
             return node
         origin=start('origin');follower=start('follower');w.pin([origin,follower])

@@ -4,6 +4,8 @@ from pathlib import Path
 import socket
 import threading
 import unittest
+import sys
+import tempfile
 
 spec = importlib.util.spec_from_file_location("workload", Path(__file__).with_name("network-workload.py"))
 workload = importlib.util.module_from_spec(spec)
@@ -11,6 +13,18 @@ spec.loader.exec_module(workload)
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_startup_process_is_owned_even_when_it_exits_before_readiness(self):
+        class Samples:
+            def add(self,_label,_pid):pass
+        owned=[]
+        with tempfile.TemporaryDirectory() as path:
+            # Python rejects the node-only --home argument and exits immediately.
+            with self.assertRaises(RuntimeError):
+                workload.Node(Path(sys.executable),Path(path)/'node','early-startup',Samples(),
+                              startup_timeout=5,owned=owned)
+        self.assertEqual(len(owned),1)
+        self.assertIsNotNone(owned[0].poll())
+
     def test_quantiles_and_empty_samples(self):
         self.assertEqual(workload.stats([4, 1, 3, 2])["median"], 2.5)
         self.assertEqual(workload.stats(list(range(1, 21)))["p95_nearest_rank"], 19)

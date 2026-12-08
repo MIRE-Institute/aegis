@@ -187,7 +187,7 @@ class PeerProxy:
 
 
 class Node:
-    def __init__(self, executable, home, label, telemetry, *, startup_timeout=30):
+    def __init__(self, executable, home, label, telemetry, *, startup_timeout=30, owned=None):
         self.home, self.label = home, label
         self.log = open(home.parent / f"{label}.log", "w", encoding="utf-8")
         self.process = subprocess.Popen([str(executable), "--home", str(home), "net", "run",
@@ -195,6 +195,10 @@ class Node:
                                          "--admin", "127.0.0.1:0"],
                                         stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1,
                                         env={k: v for k, v in os.environ.items() if not k.startswith("AEGIS_")})
+        # Register before waiting: a resource guard must also own a slow-starting
+        # process, not only nodes that have already reached RPC readiness.
+        if owned is not None:
+            owned.append(self.process)
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         telemetry.add(label, self.process.pid)
         self.lines = queue.Queue()
@@ -220,10 +224,13 @@ class Node:
             self.proxy = PeerProxy(int(found["listen"].rsplit(":", 1)[1]))
             self.token = (home / "rpc.token").read_text().strip()
         except BaseException:
-            self.process.kill()
+            if self.process.poll() is None:
+                self.process.kill()
             self.process.wait(timeout=10)
             if hasattr(self, "proxy"):
                 self.proxy.close()
+            self.reader.join(timeout=2)
+            self.process.stdout.close()
             self.log.close()
             raise
 
