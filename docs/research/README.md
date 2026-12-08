@@ -12,6 +12,8 @@ Raw logs, operator details, node homes and credentials belong under the ignored
   and ARM64 measurements, including historical failures and small-sample benches.
 - [Current validation summary](../VALIDATION_SUMMARY.md): subsequent regression
   results and unresolved work.
+- [Handshake admission validation](HANDSHAKE_ADMISSION_VALIDATION.md): bounded
+  silent-source load, honest reconnect and reservation lifetime regressions.
 
 ## Provenance after historical sanitization
 

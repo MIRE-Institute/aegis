@@ -87,9 +87,24 @@ TLS throughput campaign, aggregate-node stress measurement, Linux rerun or live
 node deployment was performed for this milestone. Virtual-clock tests establish
 scheduling behavior, not measured network throughput.
 
+## Handshake admission: 2026-12-07
+
+Implementation `fa2ead4`, based on `5ee66ea`, passed the complete Windows release
+workspace suite: **81 tests passed, zero failed, zero ignored**. Formatting and
+strict workspace Clippy passed. The new admission regression bounds one silent
+source to eight pending connections while a pinned honest peer from another
+source connects and reconnects. Reservations release after authentication,
+failure, timeout and cancellation. A single deadline bounds async TCP/TLS/Hello
+setup waits. Source/capacity refusal counters and a pending gauge are exposed.
+
+See the [public report](research/HANDSHAKE_ADMISSION_VALIDATION.md) and
+[ADR 0015](adr/0015-handshake-admission.md) for test details and limitations.
+This is a mitigation of the reproduced single-source failure, not general
+denial-of-service resistance. No live infrastructure was changed.
+
 ## Remaining work
 
-Pending-handshake fairness, aggregate and reconnect resource budgets, broader recovery
+Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource budgets, broader recovery
 authorization fault coverage, Linux and physical-network revalidation, sustained
 signed workloads and power-loss durability remain open. The active protocol uses
 two required signature families with no single-family fallback. Family
