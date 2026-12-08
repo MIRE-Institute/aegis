@@ -28,3 +28,11 @@ Private keys are not accepted on the RPC. The public RPC bind is loopback unless
 ## Verification boundary
 
 `aegis_ledger::apply` verifies signatures. `effect_*` does not. The `aegis` binary only applies transactions through `apply`. The environment variable `AEGIS_ACCEPT_ALL` is not read. Fault injection is not compiled into the binary.
+
+The recovery fault matrix targets each authorization and replacement-key proof
+witness with valid other witnesses, modeling each signature-family compromise
+separately. Its dual-compromise controls exist only in the isolated unit-test
+harness. The ordinary-library `production_recovery` integration test rejects
+each invalid witness with attempted bypass environment variables set. These
+finite tests do not prove family independence or resilience to a simultaneous
+failure of commitments, key generation, or the wallet host.

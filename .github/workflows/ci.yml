@@ -13,6 +13,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2021 --check crates/aegis-ledger/tests/support/recovery_cases.rs
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo test -p aegis-testkit
+      # Real SLH-DSA signing is exceptionally slow in debug builds. The full
+      # workspace sweep includes aegis-testkit and ordinary-library path tests.
+      - run: cargo test --release --workspace --locked --no-fail-fast

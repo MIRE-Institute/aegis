@@ -24,15 +24,19 @@ cover IPv4, native IPv6 and IPv4-mapped IPv6 accounting. See
 [ADR 0015](adr/0015-handshake-admission.md). Distributed source exhaustion,
 shared-NAT fairness, IPv6 prefix policy and reconnect-rate limits remain open.
 
-## Next: authorization assurance
+## Authorization assurance
 
-Extend the isolated compromise matrix to recovery-policy rotation, cancellation
-and replacement-key proofs. Use correctly sized invalid signatures from each
-uncompromised family, selectively valid earlier witnesses, and dual-compromise
-positive controls. Check all affected state and commitments. Keep injection
-private to unit-test builds and retain ordinary-library production-path tests.
+The isolated matrix now targets each required witness independently for
+recovery-policy rotation, cancellation, spend-policy replacement and recovery
+finalization. It combines full-length invalid signatures, real valid earlier
+witnesses and dual-compromise positive controls. Ordinary-library tests target
+the same authorization and replacement-key proof roles without injection.
+Complete state encodings and commitments are checked after rejection. Injection
+remains private to unit-test builds. Family independence, formal analysis,
+adversarial input diversity and independent review remain open; this finite
+matrix is not a comprehensive proof.
 
-## Persistence and sustained workloads
+## Next: persistence and sustained workloads
 
 Measure signed-transaction throughput, signing/verification latency, CPU, memory,
 disk growth, bandwidth, mempool behavior and catch-up under sustained load.

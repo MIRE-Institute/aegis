@@ -606,6 +606,13 @@ pub fn seal_prepared(
 
 #[cfg(test)]
 mod tests {
+    use crate as ledger;
+    mod recovery_cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/recovery_cases.rs"
+        ));
+    }
     use super::witness_fault;
     use super::*;
     use aegis_primitives::{AlgorithmId, DEVNET_NETWORK_ID, TESTNET_NETWORK_ID};
@@ -1009,6 +1016,45 @@ mod tests {
         let _reset = Reset;
         witness_fault::set(fault);
         apply(state, bytes)
+    }
+
+    #[test]
+    fn each_recovery_role_requires_the_uncompromised_family() {
+        let mut negatives = 0;
+        let mut dual_controls = 0;
+        for case in recovery_cases::cases() {
+            for (fault, compromised) in [
+                (1, AlgorithmId::ML_DSA_65),
+                (2, AlgorithmId::SLH_DSA_SHAKE_192S),
+            ] {
+                for target in 0..case.valid.len() {
+                    if case.valid[target].algorithm == compromised {
+                        continue;
+                    }
+                    let bytes = case.invalid_bytes(target, Some(compromised));
+                    assert_eq!(
+                        apply_under(&case.state, &bytes, fault).unwrap_err(),
+                        LedgerError::Signature,
+                        "{} fault {fault} target {:?}",
+                        case.name,
+                        case.prepared.required[target]
+                    );
+                    case.assert_unchanged();
+                    negatives += 1;
+                    // Exactly the rejected transaction must produce the valid
+                    // effect when both families are compromised in this harness.
+                    let dual = apply_under(&case.state, &bytes, 3).unwrap();
+                    assert_eq!(
+                        dual.state.encode().unwrap(),
+                        case.expected.encode().unwrap()
+                    );
+                    case.assert_unchanged();
+                    dual_controls += 1;
+                }
+            }
+        }
+        assert_eq!(negatives, 16);
+        assert_eq!(dual_controls, 16);
     }
 
     #[test]
