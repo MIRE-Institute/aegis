@@ -98,13 +98,19 @@ def run(args,root):
                                              'logical_file_bytes':soak.stable_disk_bytes(n.home)} for n in nodes}}
             markers.append(row);(root/'checkpoints.json').write_text(json.dumps(markers,indent=2))
         marker('empty-after-enrollment')
+        # The append diagnostic can verify faster than the public 60-RPS RPC
+        # limit. Drain enrollment's rate window and pace at most 40 admissions/s;
+        # waiting is outside each RPC latency sample, inside burst wall time.
+        if args.burst_order=='account':guard.sleep(1.1)
         burst=time.monotonic()
         for r,account in burst_schedule(inputs['accounts'],args.burst_order):
+            began=time.monotonic()
             tx=transfers[r,account]
             _,ms=w.timed(lambda tx=tx:origin.request('POST','/tx',tx))
             prior=len(samples);samples.append({'prior_occupancy':prior,'band':occupancy_band(prior),'ms':ms,'bytes':len(tx)})
             guard.check()
             if len(samples) in [32,64,128,256]:marker(f'queued-{len(samples)}')
+            if args.burst_order=='account':guard.sleep(max(0,.025-(time.monotonic()-began)))
         phases['burst_seconds']=time.monotonic()-burst
         w.require(origin.status()['mempool_txs']==256,'origin did not retain 256 entries')
         w.wait_status(follower,lambda s:s['mempool_txs']==256,timeout=300)
@@ -178,7 +184,8 @@ def run(args,root):
                 'shared_driver_sha256':w.sha256(Path(__file__).with_name('network-workload.py')),
                 'guard_driver_sha256':w.sha256(Path(__file__).with_name('network-soak.py')),
                 'input_manifest':manifest,'platform':platform.platform(),'python':platform.python_version(),
-                'accounts':8,'transfers':320,'peak_queue':256,'burst_order':args.burst_order,'limits':guard.limits,'startup_deadline_seconds':300,
+                'accounts':8,'transfers':320,'peak_queue':256,'burst_order':args.burst_order,
+                'admission_rate_cap':40 if args.burst_order=='account' else None,'limits':guard.limits,'startup_deadline_seconds':300,
                 'phases':phases,'admission_ms':w.stats([s['ms'] for s in samples]),
                 'admission_by_occupancy':{band:w.stats([s['ms'] for s in samples if s['band']==band]) for band in ['0-31','32-63','64-127','128-255']},
                 'samples':samples,'mining_batches':mining,'paced_admission_ms':w.stats(paced_admission),'paced_mine_ms':w.stats(paced_mine),
