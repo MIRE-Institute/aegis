@@ -34,6 +34,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
 - [Durable pending admission validation](DURABLE_PENDING_ADMISSION_VALIDATION.md):
   flushed atomic queue publication before acknowledgement, uncertain-write
   quarantine, restart reconciliation and versioned-queue migration limits.
+- [Larger-queue and storage read/metadata validation](QUEUE_LOAD_AND_READ_METADATA_VALIDATION.md):
+  signed 256-entry queue restart/drain, admission and I/O measurements,
+  fail-closed read errors and bounded block selection.
 
 ## Provenance after historical sanitization
 

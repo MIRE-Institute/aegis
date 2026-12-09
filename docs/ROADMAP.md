@@ -87,9 +87,19 @@ limits. See [ADR 0020](adr/0020-durable-pending-admission.md) and the
 [durable-admission report](research/DURABLE_PENDING_ADMISSION_VALIDATION.md).
 Complete suites pass 106 tests on each platform.
 
-Next, measure larger-queue admission latency and resources, and expand
-read/metadata fault coverage. Keep platform guarantees explicit before authorized
-disposable device-level power-loss experiments.
+The [larger-queue/read-metadata milestone](research/QUEUE_LOAD_AND_READ_METADATA_VALIDATION.md)
+adds 119 returned-error cases per platform, fail-closed checkpoint reads,
+block-byte-budget selection and one-pass pending reload/revalidation. Complete
+suites pass 115 Rust tests and seven harness checks per platform. A real signed
+256-transaction queue survives abrupt restart and drains across bounded blocks;
+the same 320-transfer profile runs on Windows and ARM64.
+
+Next, reduce repeated admission verification and snapshot write amplification.
+Any checkpoint-aware reuse or batching must preserve ordered replay, signature
+checks, quotas, durable acknowledgement and quarantine on uncertain writes.
+Choose a design from the measured occupancy/I/O costs before extending load.
+Keep platform guarantees explicit before authorized disposable device-level
+power-loss experiments.
 Process termination tests do not prove power-loss durability. Multi-hour and
 near-capacity loads, WAN behavior, fairness under churn and maximum sustainable
 signing remain open.

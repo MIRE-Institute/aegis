@@ -286,6 +286,32 @@ counters. An independent reader verified the migrated empty queue envelope and
 checksum; receipt routes passed smoke checks. The consistent backup and previous
 image remain private, with a guard against unsafe nonempty-queue downgrade.
 
+## Larger queues and read/metadata failures: 2026-12-08
+
+Rust source `4de821a4e9e1329dd2185c1e9b377207ba149f13` passes **115 Rust tests
+on each platform**, zero failed, ignored or filtered. The final measurement
+harness at `5f4916b` passes seven Python checks each. Formatting and strict
+Windows all-target Clippy pass. The private read boundary adds 119 error cases
+per platform; returned I/O errors no longer select older checkpoints or silently
+truncate blob inventories. Corrupt-but-readable checkpoint recovery remains.
+
+Block selection respects the existing byte limit, retaining the remainder;
+reload/revalidation applies each sorted candidate once. The identical genuine
+320-transfer profile on Windows and ARM64 survives abrupt restart with 256
+queued entries, drains 208 then 48, and checks 960 exact canonical receipts.
+Live admission verification and full-snapshot rewrite costs still grow with
+occupancy. See [ADR 0021](adr/0021-storage-read-failures-and-bounded-queue-drain.md)
+and the [public measurements](research/QUEUE_LOAD_AND_READ_METADATA_VALIDATION.md)
+for timings, baseline failures, artifact hashes and limits.
+
+The Pi replacement preserves the stopped checkpoint at height
+9,677, identity/configuration hashes, consistent private backup and
+previous image/source. It advances to 9,703, storage ready and synced with
+zero invalid-block/peer-violation counters. Independent read-only checks pass.
+No live failure injection or ledger rollback occurs. Further work targets
+admission verification reuse/batching and snapshot write amplification while
+preserving durable acknowledgement and quarantine rules.
+
 ## Remaining work
 
 Distributed-source/shared-NAT admission fairness, aggregate and reconnect resource
