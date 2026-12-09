@@ -1,6 +1,6 @@
 # Validation summary
 
-This is a sanitized summary of development evidence recorded December 6–8,
+This is a sanitized summary of development evidence recorded December 6–9,
 2026. Private laboratory reports are retained locally under the ignored
 `research/` directory. Public summaries omit machine names, internal addresses,
 operator usernames, local deployment paths and credential values.
@@ -311,6 +311,40 @@ zero invalid-block/peer-violation counters. Independent read-only checks pass.
 No live failure injection or ledger rollback occurs. Further work targets
 admission verification reuse/batching and snapshot write amplification while
 preserving durable acknowledgement and quarantine rules.
+
+## Exact-state append admission: 2026-12-09
+
+Rust source `40aa5bb90c1cda27516664619471f632989f67f4` passes **117 Rust tests
+per platform**, zero failed, ignored or filtered. The final driver at `07f2f19`
+passes eight Python checks per platform. Windows formatting, shared-fixture
+formatting and strict all-target Clippy pass.
+
+One process-local validated prefix can be reused for a strict subject/nonce
+append at exactly the same complete ledger state. The new transaction still
+receives ordinary dual-family authorization and ledger checks. Earlier insertion
+or a different state executes complete replay. Removal and pending storage faults
+clear reuse; restart/revalidation derive it from ordinary applications. Genuine invalid
+ML-DSA and SLH-DSA candidates are tested independently against full replay, along
+with changed state, dependencies and existing persistence quarantine checks.
+
+Six owned-process profiles pass 5,760 exact receipt checks using one unchanged
+signed input set: a ten-minute rotated workload and shorter new/previous-node
+account-order diagnostics on each architecture. All retain 256 entries across
+abrupt restart and drain 208 then 48. See
+[ADR 0022](adr/0022-exact-state-append-admission.md) and the
+[public measurements](research/APPEND_ADMISSION_VALIDATION.md) for timings,
+request pacing, memory costs and single-run comparison limits. Full-snapshot
+write amplification remains; larger-ledger cache resources need validation.
+
+The controlled Pi upgrade preserves the stopped checkpoint at height
+11,088, identity/configuration hashes and consistent private backup/previous
+image/source. It advances locally to 11,089, storage ready with zero
+invalid-block/peer-violation counters. The replacement remains isolated with zero
+peers and `synced=false`. Live peer synchronization is unverified.
+The old node was already isolated; peer/mining configuration is preserved.
+Read-only storage health, receipt/nonce routes and the empty queue checksum pass.
+History-scan timing sets a bounded readiness
+allowance. No live fault injection or ledger rollback occurs.
 
 ## Remaining work
 

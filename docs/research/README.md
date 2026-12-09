@@ -37,6 +37,9 @@ Raw logs, operator details, node homes and credentials belong under the ignored
 - [Larger-queue and storage read/metadata validation](QUEUE_LOAD_AND_READ_METADATA_VALIDATION.md):
   signed 256-entry queue restart/drain, admission and I/O measurements,
   fail-closed read errors and bounded block selection.
+- [Exact-state append admission validation](APPEND_ADMISSION_VALIDATION.md):
+  strict-append prefix reuse, complete-state binding, independently invalid
+  signature-family cases and interleaved/account-order measurements.
 
 ## Provenance after historical sanitization
 

@@ -94,10 +94,18 @@ suites pass 115 Rust tests and seven harness checks per platform. A real signed
 256-transaction queue survives abrupt restart and drains across bounded blocks;
 the same 320-transfer profile runs on Windows and ARM64.
 
-Next, reduce repeated admission verification and snapshot write amplification.
-Any checkpoint-aware reuse or batching must preserve ordered replay, signature
-checks, quotas, durable acknowledgement and quarantine on uncertain writes.
-Choose a design from the measured occupancy/I/O costs before extending load.
+Strict appends can now reuse one complete validated prefix only at an exactly
+equal ledger state. Every new witness still receives ordinary verification;
+earlier insertions and changed states replay the full queue. See
+[ADR 0022](adr/0022-exact-state-append-admission.md) and the
+[append validation](research/APPEND_ADMISSION_VALIDATION.md), including favorable
+account-order diagnostics and the interleaved workload. The additional ledger
+copies need larger-ledger resource validation.
+
+Next, design a journal or batching scheme to reduce snapshot write amplification.
+Preserve ordered replay, signature checks, quotas, durable acknowledgement and
+quarantine on uncertain writes. Interleaved verification reuse, larger-ledger
+resources and adverse-order workloads remain open.
 Keep platform guarantees explicit before authorized disposable device-level
 power-loss experiments.
 Process termination tests do not prove power-loss durability. Multi-hour and
