@@ -43,6 +43,17 @@ pub struct Mempool {
     slots: BTreeMap<(HashPair, u64), HashPair>,
     storage_failed: bool,
     dirty: bool,
+    replay: Option<ValidatedPrefix>,
+}
+
+/// Process-local result of ordinary ledger application. Exact state equality
+/// binds reuse to every ledger field, including height and recovery state.
+/// Only a strict append may reuse it; no cached signatures authorize a suffix.
+#[derive(Debug)]
+struct ValidatedPrefix {
+    base: LedgerState,
+    cursor: LedgerState,
+    last: (HashPair, u64),
 }
 
 impl Default for Mempool {
@@ -55,6 +66,7 @@ impl Default for Mempool {
             slots: BTreeMap::new(),
             storage_failed: false,
             dirty: true,
+            replay: None,
         }
     }
 }
@@ -137,7 +149,7 @@ impl Mempool {
             .copied()
             .unwrap_or(0);
         quota_allows(self.bytes + 4 * self.items.len(), pending, bytes.len())?;
-        self.validate_candidate(state, bytes, tx.intent.subject, tx.intent.nonce)?;
+        let cursor = self.validate_candidate(state, bytes, tx.intent.subject, tx.intent.nonce)?;
         let identity = aegis_chain::TransactionIdentity {
             transaction_id: id,
             intent_id: commit(domain::INTENT, &tx.intent_bytes).map_err(|_| Reject::Invalid)?,
@@ -145,10 +157,12 @@ impl Mempool {
             nonce: tx.intent.nonce,
         };
         self.insert_verified(identity, bytes.to_vec());
+        self.remember_prefix(state, cursor);
         Ok(id)
     }
 
     fn insert_verified(&mut self, identity: aegis_chain::TransactionIdentity, bytes: Vec<u8>) {
+        self.replay = None;
         let id = identity.transaction_id;
         self.bytes += bytes.len();
         *self.by_account.entry(identity.subject).or_insert(0) += 1;
@@ -156,6 +170,24 @@ impl Mempool {
         self.identities.insert(id, identity);
         self.slots.insert((identity.subject, identity.nonce), id);
         self.dirty = true;
+    }
+
+    fn remember_prefix(&mut self, state: &LedgerState, cursor: LedgerState) {
+        self.replay = self
+            .slots
+            .last_key_value()
+            .map(|(last, _)| ValidatedPrefix {
+                base: state.clone(),
+                cursor,
+                last: *last,
+            });
+    }
+
+    fn append_prefix(&self, state: &LedgerState, order: (HashPair, u64)) -> Option<&LedgerState> {
+        self.replay
+            .as_ref()
+            .filter(|prefix| prefix.base == *state && order > prefix.last)
+            .map(|prefix| &prefix.cursor)
     }
 
     // Input is sorted once. Every accepted prefix has already executed at this
@@ -186,6 +218,7 @@ impl Mempool {
             cursor = outcome.state;
             pool.insert_verified(identity, bytes);
         }
+        pool.remember_prefix(state, cursor);
         pool
     }
 
@@ -268,6 +301,7 @@ impl Mempool {
             Ok(txs) => txs,
             Err(err) => {
                 self.storage_failed = true;
+                self.replay = None;
                 return Err(io::Error::other(err));
             }
         };
@@ -288,6 +322,7 @@ impl Mempool {
             aegis_storage::save_pending(home, self.ordered().into_iter().map(Vec::as_slice))
         {
             self.storage_failed = true;
+            self.replay = None;
             return Err(io::Error::other(format!(
                 "pending commit uncertain; restart required: {err}"
             )));
@@ -300,6 +335,7 @@ impl Mempool {
         let Some(tx) = self.items.remove(&id) else {
             return;
         };
+        self.replay = None;
         self.dirty = true;
         self.bytes = self.bytes.saturating_sub(tx.len());
         if let Some(identity) = self.identities.remove(&id) {
@@ -321,13 +357,20 @@ impl Mempool {
         bytes: &[u8],
         subject: HashPair,
         nonce: u64,
-    ) -> Result<(), Reject> {
-        let mut cursor = next_state(state)?;
-        let mut ordered: Vec<_> = self
-            .items
-            .values()
-            .map(|tx| (tx.as_slice(), false))
-            .collect();
+    ) -> Result<LedgerState, Reject> {
+        let prefix = self.append_prefix(state, (subject, nonce));
+        let mut cursor = match prefix {
+            Some(cursor) => cursor.clone(),
+            None => next_state(state)?,
+        };
+        let mut ordered: Vec<_> = if prefix.is_some() {
+            Vec::new()
+        } else {
+            self.items
+                .values()
+                .map(|tx| (tx.as_slice(), false))
+                .collect()
+        };
         ordered.push((bytes, true));
         ordered.sort_by_key(|(tx, _)| tx_order(tx));
         for (tx, candidate) in ordered {
@@ -347,7 +390,7 @@ impl Mempool {
             // and mining. Do not silently skip an existing pending dependency.
             cursor = apply(&cursor, tx).map_err(|_| Reject::Invalid)?.state;
         }
-        Ok(())
+        Ok(cursor)
     }
 
     fn ordered(&self) -> Vec<&Vec<u8>> {
@@ -393,6 +436,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appended_candidates_match_full_replay_and_verify_new_witnesses() {
+        let f = signed::fixture_with_variants();
+        let mut cached = Mempool::default();
+        let mut reference = Mempool::default();
+        let mut invalid = Vec::new();
+        for algorithm in [
+            aegis_primitives::AlgorithmId::ML_DSA_65,
+            aegis_primitives::AlgorithmId::SLH_DSA_SHAKE_192S,
+        ] {
+            let mut tx = decode_transaction(&f.transactions[1]).unwrap();
+            let witness = tx
+                .witnesses
+                .iter_mut()
+                .find(|w| w.algorithm == algorithm)
+                .unwrap();
+            witness.signature[0] ^= 1;
+            invalid.push(aegis_ledger::seal(&tx.intent, tx.witnesses).unwrap());
+        }
+        let candidates = [
+            f.transactions[0].clone(),
+            invalid[0].clone(),
+            invalid[1].clone(),
+            f.transactions[1].clone(),
+            f.transactions[1].clone(),
+            f.variants[0].clone(),
+            vec![1, 2, 3],
+        ];
+        for (index, tx) in candidates.iter().enumerate() {
+            if (1..=3).contains(&index) {
+                assert!(cached.append_prefix(&f.state, (f.sender, 1)).is_some());
+            }
+            // Run the original complete replay for every reference admission.
+            reference.replay = None;
+            let expected = reference.admit(&f.state, tx);
+            let actual = cached.admit(&f.state, tx);
+            assert_eq!(actual, expected);
+            if index == 1 || index == 2 {
+                assert_eq!(actual, Err(Reject::Invalid));
+                assert_eq!(cached.len(), 1);
+            }
+            assert_eq!(cached.items, reference.items);
+            assert_eq!(cached.identities, reference.identities);
+            assert_eq!(cached.slots, reference.slots);
+            assert_eq!(cached.by_account, reference.by_account);
+            assert_eq!(cached.bytes, reference.bytes);
+            assert_eq!(cached.dirty, reference.dirty);
+        }
+        let rebuilt = Mempool::rebuild_sorted(&f.state, cached.items.values().cloned().collect());
+        assert_eq!(
+            cached.replay.as_ref().unwrap().cursor,
+            rebuilt.replay.unwrap().cursor
+        );
+        cached.remove(&[f.transactions[0].clone()]);
+        assert!(cached.replay.is_none());
+        assert!(cached.append_prefix(&f.state, (f.sender, 2)).is_none());
+    }
+
+    #[test]
+    fn prefix_reuse_requires_the_entire_base_state_and_strict_append_order() {
+        let f = signed::fixture_with_dependency();
+        let mut pool = Mempool::default();
+        pool.admit(&f.state, &f.transactions[0]).unwrap();
+        assert!(pool
+            .append_prefix(&f.state.clone(), (f.sender, 1))
+            .is_some());
+        assert!(pool.append_prefix(&f.state, (f.sender, 0)).is_none());
+        assert!(pool.append_prefix(&f.state, (f.recipient, 0)).is_none());
+        let before = pool.items.clone();
+        // This transaction is valid after funding, but sorts before its funder.
+        // An incorrect use of the cached final cursor would acknowledge it.
+        assert_eq!(
+            pool.admit(&f.state, f.dependency.as_ref().unwrap()),
+            Err(Reject::Invalid)
+        );
+        assert_eq!(pool.items, before);
+        let mut changed = f.state.clone();
+        changed
+            .effect_transfer(f.sender, f.recipient, aegis_primitives::Amount::new(999), 0)
+            .unwrap();
+        assert_eq!(changed.height(), f.state.height());
+        assert!(pool.append_prefix(&changed, (f.sender, 1)).is_none());
+        assert_eq!(
+            pool.admit(&changed, &f.transactions[1]),
+            Err(Reject::Invalid)
+        );
+        assert_eq!(pool.items, before);
+        let mut later = f.state.clone();
+        later.advance_for_block().unwrap();
+        assert!(pool.append_prefix(&later, (f.sender, 1)).is_none());
+        pool.revalidate(&later);
+        assert!(pool.append_prefix(&f.state, (f.sender, 1)).is_none());
+        assert!(pool.append_prefix(&later, (f.sender, 1)).is_some());
+    }
+
+    #[test]
     fn uncertain_pending_admission_rolls_back_memory_and_reopens_selected_snapshot() {
         let f = signed::fixture();
         for published in [false, true] {
@@ -419,6 +557,7 @@ mod tests {
                 Err(Reject::StorageUnavailable)
             );
             assert!(!pool.storage_ready());
+            assert!(pool.replay.is_none());
             assert_eq!(pool.len(), 1);
             assert_eq!(pool.byte_len(), before);
             assert!(pool.contains(first) && !pool.contains(second));
@@ -440,6 +579,7 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(reopened.len(), 2);
+            assert!(reopened.append_prefix(&f.state, (f.sender, 2)).is_some());
             let mut legacy = aegis_codec::Encoder::new();
             for tx in f.transactions.iter().rev() {
                 legacy.bytes(tx).unwrap();
@@ -458,6 +598,7 @@ mod tests {
             std::fs::write(home.join("pool.bin"), &corrupt).unwrap();
             assert!(reopened.reload(&home, &f.state).is_err());
             assert!(!reopened.storage_ready());
+            assert!(reopened.replay.is_none());
             assert_eq!(reopened.len(), 2);
             assert!(reopened.store(&home).is_err());
             assert_eq!(std::fs::read(home.join("pool.bin")).unwrap(), corrupt);

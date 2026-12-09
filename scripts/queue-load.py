@@ -30,6 +30,12 @@ def occupancy_band(prior):
         if start<=prior<=end:return f'{start}-{end}'
     raise ValueError('occupancy outside the fixed 256-transaction profile')
 
+
+def burst_schedule(accounts,order):
+    if order=='rotated':return [(r,(r+offset)%8) for r in range(32) for offset in range(8)]
+    w.require(order=='account','unknown burst order')
+    return [(r,a) for a in sorted(range(8),key=lambda a:bytes.fromhex(accounts[a]['id'])) for r in range(32)]
+
 def snapshot(home):
     raw=(home/'pool.bin').read_bytes()
     w.require(len(raw)>=68 and len(raw)<=128*1024**2+68 and raw[:12]==b'AEGISPOOL001','invalid queue envelope')
@@ -93,13 +99,12 @@ def run(args,root):
             markers.append(row);(root/'checkpoints.json').write_text(json.dumps(markers,indent=2))
         marker('empty-after-enrollment')
         burst=time.monotonic()
-        for r in range(32):
-            for offset in range(8):
-                account=(r+offset)%8;tx=transfers[r,account]
-                _,ms=w.timed(lambda tx=tx:origin.request('POST','/tx',tx))
-                prior=len(samples);samples.append({'prior_occupancy':prior,'band':occupancy_band(prior),'ms':ms,'bytes':len(tx)})
-                guard.check()
-                if len(samples) in [32,64,128,256]:marker(f'queued-{len(samples)}')
+        for r,account in burst_schedule(inputs['accounts'],args.burst_order):
+            tx=transfers[r,account]
+            _,ms=w.timed(lambda tx=tx:origin.request('POST','/tx',tx))
+            prior=len(samples);samples.append({'prior_occupancy':prior,'band':occupancy_band(prior),'ms':ms,'bytes':len(tx)})
+            guard.check()
+            if len(samples) in [32,64,128,256]:marker(f'queued-{len(samples)}')
         phases['burst_seconds']=time.monotonic()-burst
         w.require(origin.status()['mempool_txs']==256,'origin did not retain 256 entries')
         w.wait_status(follower,lambda s:s['mempool_txs']==256,timeout=300)
@@ -173,7 +178,7 @@ def run(args,root):
                 'shared_driver_sha256':w.sha256(Path(__file__).with_name('network-workload.py')),
                 'guard_driver_sha256':w.sha256(Path(__file__).with_name('network-soak.py')),
                 'input_manifest':manifest,'platform':platform.platform(),'python':platform.python_version(),
-                'accounts':8,'transfers':320,'peak_queue':256,'limits':guard.limits,'startup_deadline_seconds':300,
+                'accounts':8,'transfers':320,'peak_queue':256,'burst_order':args.burst_order,'limits':guard.limits,'startup_deadline_seconds':300,
                 'phases':phases,'admission_ms':w.stats([s['ms'] for s in samples]),
                 'admission_by_occupancy':{band:w.stats([s['ms'] for s in samples if s['band']==band]) for band in ['0-31','32-63','64-127','128-255']},
                 'samples':samples,'mining_batches':mining,'paced_admission_ms':w.stats(paced_admission),'paced_mine_ms':w.stats(paced_mine),
@@ -196,6 +201,8 @@ def main():
     parser.add_argument('--node-bin',type=Path,required=True);parser.add_argument('--fixture-dir',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True);parser.add_argument('--revision',required=True)
     parser.add_argument('--duration-seconds',type=float,default=600)
+    parser.add_argument('--burst-order',choices=['rotated','account'],default='rotated',
+                        help='rotated interleaving or strict subject/nonce append order')
     args=parser.parse_args()
     w.require(0<=args.duration_seconds<=900 and args.duration_seconds==args.duration_seconds,'duration must be 0..900')
     w.require(len(args.revision)==40 and all(c in '0123456789abcdef' for c in args.revision),'full revision required')

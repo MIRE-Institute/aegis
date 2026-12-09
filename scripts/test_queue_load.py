@@ -8,6 +8,16 @@ spec=importlib.util.spec_from_file_location('queue_load',Path(__file__).with_nam
 load=importlib.util.module_from_spec(spec);spec.loader.exec_module(load)
 
 class QueueTests(unittest.TestCase):
+    def test_burst_orders_preserve_nonces_and_cover_the_same_entries(self):
+        accounts=[{'id':f'{7-i:02x}'*96} for i in range(8)]
+        rotated=load.burst_schedule(accounts,'rotated')
+        ordered=load.burst_schedule(accounts,'account')
+        self.assertEqual(len(ordered),256)
+        self.assertEqual(set(rotated),set(ordered))
+        self.assertEqual(ordered,sorted(ordered,key=lambda pair:(accounts[pair[1]]['id'],pair[0])))
+        for schedule in [rotated,ordered]:
+            for account in range(8):
+                self.assertEqual([r for r,a in schedule if a==account],list(range(32)))
     def test_snapshot_rejects_corruption_and_incomplete_frames(self):
         def encoded(payload):
             header=b'AEGISPOOL001'+len(payload).to_bytes(8,'little')+payload
